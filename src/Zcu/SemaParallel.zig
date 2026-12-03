@@ -254,7 +254,11 @@ pub const Begin = struct {
     locked: bool,
     claimed: bool = false,
 
-    /// Records the upstream decision. If the unit is outdated, this thread now owns it.
+    /// Records the upstream decision. While workers run, this thread now owns the unit whether
+    /// or not it was outdated: a unit that is not outdated may still be unresolved (units reached
+    /// lazily, such as `memoized_state`, are never queued), and the upstream "already resolved?"
+    /// check reads state that its analysis writes piece by piece. Without the claim a second thread
+    /// can see the first piece written, return early, and read the rest before it is set.
     pub fn decide(b: *Begin, was_outdated: bool) Allocator.Error!void {
         const zcu = b.pt.zcu;
         if (was_outdated and shouldForceDefer(b.pt)) thread(zcu, b.pt.tid).deferring = true;
@@ -266,7 +270,6 @@ pub const Begin = struct {
             b.locked = false;
             unlockGraph(zcu);
         }
-        if (!was_outdated) return;
         try zcu.sema.claims.put(zcu.gpa, b.unit, .{ .state = .running, .owner = b.pt.tid });
         thread(zcu, b.pt.tid).stats.claims += 1;
         b.claimed = true;
