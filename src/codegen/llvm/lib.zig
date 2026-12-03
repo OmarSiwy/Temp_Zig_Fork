@@ -5,11 +5,16 @@ comptime {
 }
 
 var target_registry_mutex: std.Io.Mutex = .init;
+/// Registering a target again writes to the registry, which other threads may be reading by then.
+/// Guarded by `target_registry_mutex`.
+var last_initialized: ?std.Target.Cpu.Arch = null;
 pub fn initializeLLVMTarget(io: Io, arch: std.Target.Cpu.Arch) void {
     // Repeated initialization is safe, as targets which have already been registered will be skipped.
     // It is however the client's responsibility to synchronize registry access.
     target_registry_mutex.lockUncancelable(io);
     defer target_registry_mutex.unlock(io);
+    if (last_initialized == arch) return;
+    last_initialized = arch;
 
     switch (arch) {
         .aarch64, .aarch64be => {
@@ -255,6 +260,39 @@ pub fn loadGeneratedBitcode(
     {
         return comp.link_diags.fail("Failed to parse bitcode", .{});
     }
+
+    return .{ context, module };
+}
+
+/// Like `loadGeneratedBitcode`, for the modules of a build with several LLVM parts. The result is one
+/// module whose order of functions and globals does not depend on thread timing.
+pub fn loadGeneratedParts(
+    comp: *Compilation,
+    bitcodes: []const []const u32,
+) link.Error!struct { *bindings.Context, *bindings.Module } {
+    initializeLLVMTarget(comp.io, comp.getTarget().cpu.arch);
+
+    const gpa = comp.gpa;
+    const ptrs = try gpa.alloc([*]const u8, bitcodes.len);
+    defer gpa.free(ptrs);
+    const lens = try gpa.alloc(usize, bitcodes.len);
+    defer gpa.free(lens);
+    for (ptrs, lens, bitcodes) |*ptr, *len, bitcode| {
+        ptr.* = @ptrCast(bitcode.ptr);
+        len.* = bitcode.len * 4;
+    }
+
+    const context: *bindings.Context = .create();
+    errdefer context.dispose();
+    context.enableBrokenDebugInfoCheck();
+
+    var module: *bindings.Module = undefined;
+    var error_message: [*:0]const u8 = undefined;
+    if (context.linkParts(ptrs.ptr, lens.ptr, bitcodes.len, &module, &error_message)) {
+        defer bindings.disposeMessage(error_message);
+        return comp.link_diags.fail("failed to join {d} LLVM parts: {s}", .{ bitcodes.len, error_message });
+    }
+    if (context.getBrokenDebugInfo()) return comp.link_diags.fail("Failed to parse bitcode", .{});
 
     return .{ context, module };
 }

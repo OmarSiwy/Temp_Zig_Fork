@@ -41,6 +41,17 @@ pub const Context = opaque {
     pub const getBrokenDebugInfo = ZigLLVMGetBrokenDebugInfo;
     extern fn ZigLLVMGetBrokenDebugInfo(C: *Context) bool;
 
+    /// Joins the modules of `-fllvm-parts` (issue #9) into one that belongs to this context.
+    pub const linkParts = ZigLLVMLinkParts;
+    extern fn ZigLLVMLinkParts(
+        C: *Context,
+        bitcode: [*]const [*]const u8,
+        bitcode_len: [*]const usize,
+        n: usize,
+        OutModule: **Module,
+        ErrorMessage: *[*:0]const u8,
+    ) bool;
+
     pub const intType = LLVMIntTypeInContext;
     extern fn LLVMIntTypeInContext(C: *Context, NumBits: c_uint) *Type;
 };
@@ -49,6 +60,10 @@ pub const Module = opaque {
     pub const dispose = LLVMDisposeModule;
     extern fn LLVMDisposeModule(*Module) void;
 };
+
+/// Whether different contexts can be used on different threads. LLVM can be built without that.
+pub const isMultithreaded = LLVMIsMultithreaded;
+extern fn LLVMIsMultithreaded() Bool;
 
 pub const disposeMessage = LLVMDisposeMessage;
 extern fn LLVMDisposeMessage(Message: ?[*:0]const u8) void;
