@@ -359,21 +359,43 @@ pub fn flush(
     // inputs into a consistent order now.
     {
         const InputSortContext = struct {
+            /// Whether inputs with one basename are ordered too. The sort is stable, so without
+            /// this they stay in arrival order, which is what upstream does.
+            tie_break: bool,
+
             fn lessThan(ctx: @This(), lhs: link.Input, rhs: link.Input) bool {
-                _ = ctx;
                 // We can't sort by full path because that could vary between runs where we still
                 // want reproducibility (e.g. the path is affected by cwd). So instead, let's sort
                 // by basename---that's good enough for our purposes since we never link two
                 // vendored libraries/objects with the same name.
                 const lhs_name = fs.path.basename(lhs.path().sub_path);
                 const rhs_name = fs.path.basename(rhs.path().sub_path);
-                return std.mem.order(u8, lhs_name, rhs_name).compare(.lt);
+                switch (std.mem.order(u8, lhs_name, rhs_name)) {
+                    .lt => return true,
+                    .gt => return false,
+                    .eq => {},
+                }
+                if (!ctx.tie_break) return false;
+                // A user's program can have `a/util.c` and `b/util.c` (fork issue #12). The
+                // directory above an object is the digest of its compilation, or what the user
+                // wrote; neither changes with the cwd.
+                return std.mem.lessThan(
+                    u8,
+                    parentBasename(lhs.path().sub_path),
+                    parentBasename(rhs.path().sub_path),
+                );
+            }
+
+            fn parentBasename(sub_path: []const u8) []const u8 {
+                return fs.path.basename(fs.path.dirname(sub_path) orelse "");
             }
         };
         std.mem.sort(
             link.Input,
             self.all_inputs.items,
-            @as(InputSortContext, .{}),
+            @as(InputSortContext, .{
+                .tie_break = if (comp.zcu) |zcu| zcu.sema.reproducible() else false,
+            }),
             InputSortContext.lessThan,
         );
     }
