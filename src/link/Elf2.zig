@@ -155,6 +155,15 @@ dso_globals: DsoGlobals,
 ///
 /// Equivalent to a `PROGBITS` section's `MappedFile.Node` being marked as "moved".
 bss_moved: bool,
+/// What `.dynstr` and `.bss` held once the last link input was loaded (`prelink`), or `null` before
+/// that and without a `.dynamic` section. What they hold beyond it came from the ZCU, in arrival
+/// order, and `rebuildDynamic` writes it again (fork issue #12).
+prelink_mark: ?struct {
+    /// The end of the strings in `.dynstr`, and how many there are.
+    dynstr_end: u32,
+    dynstr_len: u32,
+    bss_size: u64,
+},
 /// The head of a linked list of relocations targeting a section. This is stored out-of-line because
 /// it only applies to input `SHT_NOBITS` and a few other fixed sections.
 section_first_target_reloc: std.array_hash_map.Auto(Section.Index, Reloc.Index),
@@ -6099,6 +6108,7 @@ fn create(
         },
 
         .bss_moved = false,
+        .prelink_mark = null,
         .section_first_target_reloc = .empty,
 
         .init_array_priorities = try .create(arena),
@@ -10566,6 +10576,14 @@ pub fn prelink(elf: *Elf, prog_node: std.Progress.Node) link.Error!void {
         error.MappedFileIo => return diags.fail("failed to write output file: {t}", .{elf.mf.io_err.?}),
         else => |e| return e,
     };
+    if (elf.shndx.dynamic != .UNDEF) {
+        const dynstr = Section.Merge.Index.dynstr.ptr(elf);
+        elf.prelink_mark = .{
+            .dynstr_end = dynstr.free_list.items[0],
+            .dynstr_len = @intCast(dynstr.entry_map.count()),
+            .bss_size = elf.shndx.bss.size(elf),
+        };
+    }
     try elf.updateSegmentLoadAddresses();
 }
 fn prelinkInner(elf: *Elf) Error!void {
@@ -12600,6 +12618,17 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
             else => |e| return diags.fail("dumping link snapshot failed: {t}", .{e}),
         };
     }
+}
+
+/// Whether the tables of dynamic linking are built again and sorted at flush (fork issue #12, E6):
+/// `rebuildDynamic`, `dynamicTableSize`, `sortDynamic`.
+fn reproducibleDynamic(elf: *const Elf) bool {
+    const comp = elf.base.comp;
+    if (!Zcu.SemaParallel.reproducible_enabled.elf2_dynamic) return false;
+    if (elf.shndx.dynamic == .UNDEF or comp.config.incremental) return false;
+    const zcu = comp.zcu orelse return false;
+    // An explicit `-freproducible` with one thread is accepted for every output, covered or not.
+    return zcu.sema.reproducible() and Zcu.SemaParallel.reproducibleSupported(&comp.config, .elf);
 }
 
 /// Puts the layout of the file into an order which does not depend on the order in which link tasks

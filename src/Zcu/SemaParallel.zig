@@ -57,6 +57,11 @@ pub const reproducible_enabled = struct {
     /// Rests on `Elf2.canonicalize`, `Elf2.sortSymtab`, `Elf2.sortShdrs` and the held link inputs
     /// of `link.Queue`. Check: `test/elf_repro/run.sh`.
     pub const elf2_static = true;
+    /// The same with a `.dynamic` section: a dynamic executable, a PIE (static or dynamic) and a
+    /// shared library. Needs `elf2_static`. Rests on `Elf2.rebuildDynamic`, which builds the tables
+    /// of dynamic linking again at flush, and on `Elf2.sortDynamic`. Off until the dynamic checks of
+    /// `test/elf_repro/run.sh` pass with it on; while it is off they skip themselves.
+    pub const elf2_dynamic = false;
 };
 
 /// Whether this configuration can put its output into an order that does not depend on thread
@@ -65,9 +70,9 @@ pub const reproducible_enabled = struct {
 ///
 /// Not covered, whatever the switches say:
 /// * incremental builds (the callers check that);
-/// * the new ELF linker with anything dynamic, a PIE included. `.dynsym`, `.dynstr`, `.hash`,
-///   `.gnu.version*`, `.plt`, `.got.plt`, `.rela.plt` and `.rela.dyn` follow arrival order, and
-///   the sizes of five of them depend on what was added and removed on the way (HANDOFF.md, P11);
+/// * the new ELF linker with anything dynamic, a PIE included, while `elf2_dynamic` is off. With it
+///   on, what is left: the alignment of `.bss` stays raised by a copy relocation that was dropped
+///   again, and an undefined symbol keeps the type of whoever referred to it first;
 /// * the new ELF linker with debug information, relocatables and archives;
 /// * the old ELF linker, the COFF and Wasm linkers, and the new Mach-O linker;
 /// * error names that exist only at comptime, whose integers depend on analysis order
@@ -81,8 +86,12 @@ pub fn reproducibleSupported(config: *const Compilation.Config, ofmt: std.Target
     }
     if (!reproducible_enabled.elf2_static) return false;
     if (ofmt != .elf or !config.use_new_linker) return false;
-    if (config.output_mode != .Exe or config.link_mode != .static or config.pie) return false;
-    return config.debug_format == .strip;
+    if (config.debug_format != .strip) return false;
+    return switch (config.output_mode) {
+        .Obj => false,
+        .Exe => reproducible_enabled.elf2_dynamic or (config.link_mode == .static and !config.pie),
+        .Lib => reproducible_enabled.elf2_dynamic and config.link_mode == .dynamic,
+    };
 }
 
 pub const Order = union(enum) {
