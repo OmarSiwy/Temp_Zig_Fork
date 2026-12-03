@@ -10,6 +10,15 @@ known issues with a reproduction for each, and the next steps per proposal.
 
 ## 1. State at a glance
 
+Branch `ps/finish` (`025fd74f..ps/finish`) adds steps L0 to L5, E0 to E2, E4, E5, G1, A1 to A3
+and F0 of `plan-lto-and-leftovers.md`. It was written under a rule of no builds: every changed Zig
+file passes `zig ast-check` and `zig fmt --check`, which is parsing, not type checking; the shell
+scripts pass `sh -n`; `src/zig_llvm.cpp` and the workflow file were checked by nothing. Not done:
+E6 (inventory only, section 6) and C2 (not started: `NameClashTable` keys its owners by
+`InternPool.Index`, a nav is not one, and it was not established that a clash recorded during
+flush would be reported instead of ignored). `test/parallel_all.sh <zig> [reference-zig]` runs
+every check.
+
 | Proposal | Issue | State | Verified here |
 |---|---|---|---|
 | P1 baseline, flake, measurements | #2 | Done | Builds; `ci/measure.sh` not run (needs 8+ cores) |
@@ -19,10 +28,10 @@ known issues with a reproduction for each, and the next steps per proposal.
 | P5 publish when complete | #6 | Done | Yes |
 | P6 claims, workers, serial tail | #7 | Done; 2 races fixed after first commit | Yes (self-analysis at 4 threads, stress loops) |
 | P7 content-hash names | #8 | Done in the frontend and C backend; linker names not done | Yes for frontend names |
-| P8 parallel LLVM | #9 | Release/Debug codegen split written; N builders, `thin` and gates not done | Zig side type-checked only; C++ not compiled (no LLVM headers here) |
+| P8 parallel LLVM | #9 | Codegen split, N builders, full and thin LTO with parts, `-fllvm-split=thin` written (`ps/finish`); gates not run | Nothing: the Zig side parses (`zig ast-check`), the C++ was checked by no tool, none of it was compiled or run |
 | P9 parallel incremental | #10 | Done | `test-incremental` native cases pass with threads |
 | P10 contention | #11 | Changes 1 and 4 plus counters done; 2, 3, 5, 6 wait on measurements | Yes for correctness; no scaling numbers |
-| P11 reproducible output | #12 | Flag, sort key, C backend done; ELF2, MachO2, LLVM not done | C output: remaining diff explained in section 5.2 |
+| P11 reproducible output | #12 | Flag, sort key, C backend done. Written and switched off (`reproducible_enabled`): LLVM parts sorted, new ELF linker for static executables with `linksection` sections and held link inputs. Dynamic ELF: inventory only (section 6). MachO2: not started | C output as before. The rest: nothing, never compiled or run |
 
 Commits on top of upstream, oldest first:
 

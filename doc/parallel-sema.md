@@ -57,6 +57,9 @@ orders and 6 runs with 4 threads.
 
 ## LTO and splitting
 
+Status: this section says what the code is written to do. As of the commits that added it
+(branch `ps/finish`), none of it has been compiled or run; `test/lto/run.sh` is the check.
+
 `-fllvm-split` is what Zig does to its own code. `-flto` is what the linker does to everything,
 Zig, C and C++ alike, and needs LLD (ELF, COFF, Wasm; not Mach-O). `-flto` selects the LLVM
 backend; `-flto -fno-llvm` is an error.
