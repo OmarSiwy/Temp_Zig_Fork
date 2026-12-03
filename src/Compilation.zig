@@ -4538,6 +4538,8 @@ fn performAllTheWork(
     var misc_group: Io.Group = .init;
     defer misc_group.cancel(io);
 
+    if (comp.zcu) |zcu| Zcu.SemaParallel.beginUpdate(zcu);
+
     try comp.link_queue.start(comp, update_arena);
     defer comp.link_queue.cancel(io);
 

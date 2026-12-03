@@ -35661,8 +35661,9 @@ fn instanceIdentity(
     bare_return_type: InternPool.Index,
     flags: struct { u32, bool, bool },
 ) Allocator.Error!u64 {
-    var h: std.hash.Wyhash = .init(0x66756e63); // "func"
-    try Zcu.Identity.hashInto(pt, &h, generic_owner);
+    var h = Zcu.Identity.hasher(pt.zcu, 0x66756e63); // "func"
+    // The pool ignores coercions of the generic owner, so the name has to as well.
+    try Zcu.Identity.hashInto(pt, &h, pt.zcu.intern_pool.unwrapCoercedFunc(generic_owner));
     try Zcu.Identity.hashInto(pt, &h, comptime_args);
     try Zcu.Identity.hashInto(pt, &h, runtime_param_tys);
     try Zcu.Identity.hashInto(pt, &h, bare_return_type);
