@@ -50,6 +50,13 @@
           then prebuiltZig pkgs entry
           else pkgs.lib.warn "no prebuilt compiler for this source and system: building it takes 30 minutes or more (see ci/release.sh)" (llvmZig pkgs);
 
+      # The compiler detects the native ABI from /usr/bin/env, which is missing in Nix builds,
+      # including those of projects that use this compiler. nixpkgs' Zig does the same.
+      patchEnvPath = pkgs: ''
+        substituteInPlace lib/std/zig/system.zig \
+          --replace-fail "/usr/bin/env" "${pkgs.coreutils}/bin/env"
+      '';
+
       # Built with only a C compiler: bootstrap.c -> zig2 -> zig (stage3).
       # No LLVM, so this compiler uses the self-hosted backends and has no release
       # optimizations of its own. It is the one the correctness tests use.
@@ -61,6 +68,7 @@
         # The generated zig2.c is 228 MB; compiling it needs about 8 GB of RAM.
         requiredSystemFeatures = [ "big-parallel" ];
         dontConfigure = true;
+        postPatch = patchEnvPath pkgs;
         buildPhase = ''
           runHook preBuild
           export HOME=$TMPDIR
@@ -101,7 +109,10 @@
             # The result is attached to a release: it must run on any CPU, not only the builder's.
             "-DZIG_TARGET_MCPU=baseline"
             "-DZIG_STATIC_ZLIB=OFF"
+            # The language reference runs about 300 examples and is not needed to use the compiler.
+            "-DZIG_EXTRA_BUILD_ARGS=-Dno-langref"
           ];
+          postPatch = patchEnvPath pkgs;
           preBuild = ''
             export HOME=$TMPDIR
             export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global-cache
