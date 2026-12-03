@@ -3332,8 +3332,10 @@ pub fn markDependeeOutdated(
 ) !void {
     const gpa = zcu.comp.gpa;
     deps_log.debug("outdated dependee: {f}", .{zcu.fmtDependee(dependee)});
+    if (!zcu.comp.config.incremental) return; // nothing depends on anything
     SemaParallel.lockGraph(zcu);
     defer SemaParallel.unlockGraph(zcu);
+    SemaParallel.noteManyReady(zcu);
     // The dependency lists are written under the side lock (`PerThread.addDependency`,
     // `resetUnit`). Lock order: graph, then side.
     SemaParallel.lockSide(zcu);
@@ -3393,8 +3395,10 @@ pub fn markDependeeOutdated(
 }
 
 pub fn markPoDependeeUpToDate(zcu: *Zcu, dependee: InternPool.Dependee) !void {
+    if (!zcu.comp.config.incremental) return; // nothing depends on anything
     SemaParallel.lockGraph(zcu);
     defer SemaParallel.unlockGraph(zcu);
+    SemaParallel.noteManyReady(zcu);
     SemaParallel.lockSide(zcu);
     defer SemaParallel.unlockSide(zcu);
     if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(zcu.comp.io);
@@ -3846,6 +3850,11 @@ pub fn ensureFuncBodyAnalysisQueued(zcu: *Zcu, func: InternPool.Index) !void {
     // While analysis threads run, setting the "wanted" bit and queueing must be one step under the
     // graph lock; otherwise another thread could see the bit set before the unit is queued and
     // conclude that the unit is already analyzed.
+    //
+    // Reading the bit first without the lock is fine (issue #11): if it is set, the thread that set
+    // it holds the graph lock until the unit is queued, and every check for "is this unit outdated"
+    // takes that lock. Almost all calls end here, so the lock is not taken per reference.
+    if (ip.wantsRuntimeFnAnalysis(func)) return;
     SemaParallel.lockGraph(zcu);
     defer SemaParallel.unlockGraph(zcu);
     if (ip.setWantRuntimeFnAnalysis(io, func)) {
@@ -3866,7 +3875,9 @@ pub fn ensureNavValAnalysisQueued(zcu: *Zcu, nav: InternPool.Nav.Index) !void {
     const gpa = comp.gpa;
     const io = comp.io;
     const ip = &zcu.intern_pool;
-    // See `ensureFuncBodyAnalysisQueued` for why this is locked before the bit is set.
+    // See `ensureFuncBodyAnalysisQueued` for why this is locked before the bit is set, and why the
+    // unlocked check is enough.
+    if (ip.wantsNavAnalysis(nav)) return;
     SemaParallel.lockGraph(zcu);
     defer SemaParallel.unlockGraph(zcu);
     if (ip.setWantNavAnalysis(io, nav)) {
@@ -3976,6 +3987,9 @@ pub fn resetUnit(zcu: *Zcu, unit: AnalUnit) void {
         // This is the first time `unit` is being analyzed, so there is no stale data to clear.
         return;
     }
+    // The same holds while workers run in a non-incremental build: claims make sure each unit runs
+    // once, and retries happen in the serial tail (issue #11).
+    if (zcu.sema.active and !zcu.comp.config.incremental) return;
     SemaParallel.lockSide(zcu);
     defer SemaParallel.unlockSide(zcu);
 

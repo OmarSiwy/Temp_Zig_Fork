@@ -13266,13 +13266,29 @@ pub fn setWantRuntimeFnAnalysis(ip: *InternPool, io: Io, func_index: Index) bool
     local.mutate.extra.mutex.lockUncancelable(io);
     defer local.mutate.extra.mutex.unlock(io);
 
-    const a = funcAnalysisPtr(ip, func_index);
-    if (a.want_runtime_analysis) {
-        return false;
-    } else {
-        a.want_runtime_analysis = true;
-        return true;
-    }
+    const analysis_ptr = ip.funcAnalysisPtr(func_index);
+    var analysis = analysis_ptr.*;
+    if (analysis.want_runtime_analysis) return false;
+    analysis.want_runtime_analysis = true;
+    // Atomic because `wantsRuntimeFnAnalysis` reads it without the lock.
+    @atomicStore(FuncAnalysis, analysis_ptr, analysis, .release);
+    return true;
+}
+
+/// Whether `setWantRuntimeFnAnalysis` would return false. Takes no lock, so it may miss a call that
+/// another thread is making right now, but it never reports a call which has not happened.
+pub fn wantsRuntimeFnAnalysis(ip: *const InternPool, func_index: Index) bool {
+    const analysis = @atomicLoad(FuncAnalysis, ip.funcAnalysisPtr(func_index), .monotonic);
+    return analysis.want_runtime_analysis;
+}
+
+/// Like `wantsRuntimeFnAnalysis`, for `setWantNavAnalysis`.
+pub fn wantsNavAnalysis(ip: *const InternPool, nav_index: Nav.Index) bool {
+    const unwrapped = nav_index.unwrap(ip);
+    const navs = ip.getLocalShared(unwrapped.tid).navs.acquire().view();
+    if (navs.items(.analysis_namespace)[unwrapped.index] == .none) return true;
+    const bits = @atomicLoad(Nav.Repr.Bits, &navs.items(.bits)[unwrapped.index], .monotonic);
+    return bits.want_analysis;
 }
 
 /// Like `setWantTypeLayout`, but for runtime analysis of a `Nav`, using the `Nav.analysis.wanted` flag.

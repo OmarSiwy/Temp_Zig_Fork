@@ -73,6 +73,10 @@ pub const Thread = struct {
     deferring: bool = false,
     /// The unit this thread is blocked on. Guarded by `State.wait_mutex`.
     waiting_on: ?AnalUnit = null,
+    /// Set while this thread sleeps on `wake` until `sleeping_on` has no owner, so that ending a
+    /// unit wakes only the threads that want it (#11). Guarded by `State.claim_mutex`.
+    sleeping_on: ?AnalUnit = null,
+    wake: Io.Condition = .init,
     /// Counts units ended on this thread, for `Config.defer_every`.
     defer_counter: u32 = 0,
     /// Units queued by this thread while it was building a type (#6). They are claimed as
@@ -195,8 +199,14 @@ pub const State = struct {
     /// Guards `claims`, `deferred`, `in_flight`, `done`, and `Zcu.outdated`,
     /// `Zcu.potentially_outdated` and `Zcu.outdated_ready` while `active`.
     claim_mutex: Io.Mutex = .init,
-    /// Broadcast whenever a claim changes state or a unit becomes ready.
-    claim_cond: Io.Condition = .init,
+    /// Workers with nothing to do sleep here. Signaled once per unit that becomes ready, and
+    /// broadcast when the run is over.
+    ready_cond: Io.Condition = .init,
+    /// Units that became ready since `claim_mutex` was taken; `unlockClaims` wakes that many
+    /// workers. `maxInt` means an unknown number. Guarded by `claim_mutex`.
+    ready_added: u32 = 0,
+    /// Number of threads with `Thread.sleeping_on` set. Guarded by `claim_mutex`.
+    sleepers: u32 = 0,
     claims: std.AutoHashMapUnmanaged(AnalUnit, Claim) = .empty,
     /// Units to retry in the serial tail.
     deferred: std.ArrayList(AnalUnit) = .empty,
@@ -259,6 +269,7 @@ pub fn lockSide(zcu: *Zcu) void {
     if (!zcu.sema.active) return;
     const io = zcu.comp.io;
     if (!zcu.sema.config.stats) return zcu.sema.side_mutex.lockUncancelable(io);
+    if (zcu.sema.side_mutex.tryLock()) return;
     const start: Io.Timestamp = .now(io, .awake);
     zcu.sema.side_mutex.lockUncancelable(io);
     thread(zcu, current_tid).stats.side_lock_ns += nsSince(io, start);
@@ -267,17 +278,49 @@ pub fn unlockSide(zcu: *Zcu) void {
     if (zcu.sema.active) zcu.sema.side_mutex.unlock(zcu.comp.io);
 }
 pub fn lockGraph(zcu: *Zcu) void {
-    if (!zcu.sema.active) return;
-    const io = zcu.comp.io;
-    if (!zcu.sema.config.stats) return zcu.sema.claim_mutex.lockUncancelable(io);
-    const start: Io.Timestamp = .now(io, .awake);
-    zcu.sema.claim_mutex.lockUncancelable(io);
-    thread(zcu, current_tid).stats.graph_lock_ns += nsSince(io, start);
+    if (zcu.sema.active) lockClaims(zcu);
 }
 pub fn unlockGraph(zcu: *Zcu) void {
-    if (zcu.sema.active) {
-        zcu.sema.claim_cond.broadcast(zcu.comp.io);
-        zcu.sema.claim_mutex.unlock(zcu.comp.io);
+    if (zcu.sema.active) unlockClaims(zcu);
+}
+
+fn lockClaims(zcu: *Zcu) void {
+    const s = &zcu.sema;
+    assert(s.active);
+    const io = zcu.comp.io;
+    if (!s.config.stats) return s.claim_mutex.lockUncancelable(io);
+    if (s.claim_mutex.tryLock()) return;
+    const start: Io.Timestamp = .now(io, .awake);
+    s.claim_mutex.lockUncancelable(io);
+    thread(zcu, current_tid).stats.graph_lock_ns += nsSince(io, start);
+}
+
+/// Releases `claim_mutex`, then wakes one idle worker for each unit that became ready under it.
+fn unlockClaims(zcu: *Zcu) void {
+    const s = &zcu.sema;
+    const io = zcu.comp.io;
+    const added = s.ready_added;
+    s.ready_added = 0;
+    s.claim_mutex.unlock(io);
+    // After the unlock, so a woken worker does not run straight into the held mutex. No wakeup is
+    // lost: a worker checks the ready set under the mutex before it sleeps.
+    if (added >= s.threads.len) {
+        s.ready_cond.broadcast(io);
+    } else for (0..added) |_| s.ready_cond.signal(io);
+}
+
+/// Notes that an unknown number of units may become ready under the graph lock the caller holds.
+pub fn noteManyReady(zcu: *Zcu) void {
+    if (zcu.sema.active) zcu.sema.ready_added = std.math.maxInt(u32);
+}
+
+/// Wakes the threads waiting for `unit`, which no longer has an owner. Caller holds `claim_mutex`.
+fn wakeSleepers(zcu: *Zcu, unit: AnalUnit) void {
+    const s = &zcu.sema;
+    if (s.sleepers == 0) return;
+    for (s.threads) |*t| {
+        const want = t.sleeping_on orelse continue;
+        if (want == unit) t.wake.signal(zcu.comp.io);
     }
 }
 
@@ -419,30 +462,29 @@ pub fn beginUnit(pt: Zcu.PerThread, unit: AnalUnit) (Allocator.Error || error{An
     }
 
     try releaseHeld(pt);
-    const io = zcu.comp.io;
-    s.claim_mutex.lockUncancelable(io);
+    lockClaims(zcu);
     while (true) {
         const entry = s.claims.get(unit) orelse break;
         switch (entry.state) {
             .held, .picked => if (entry.owner == pt.tid) break,
             .running => assert(entry.owner != pt.tid), // callers check `onMyStack` first
             .done_ok => {
-                s.claim_mutex.unlock(io);
+                unlockClaims(zcu);
                 return .{ .pt = pt, .unit = unit, .result = .settled_ok, .locked = false };
             },
             .done_failed => {
-                s.claim_mutex.unlock(io);
+                unlockClaims(zcu);
                 return .{ .pt = pt, .unit = unit, .result = .settled_failed, .locked = false };
             },
             .deferred => {
-                s.claim_mutex.unlock(io);
+                unlockClaims(zcu);
                 return deferTop(pt);
             },
         }
         // Owned by another thread.
-        s.claim_mutex.unlock(io);
+        unlockClaims(zcu);
         try waitFor(pt, unit);
-        s.claim_mutex.lockUncancelable(io);
+        lockClaims(zcu);
     }
     return .{ .pt = pt, .unit = unit, .result = .check, .locked = true };
 }
@@ -494,7 +536,11 @@ fn waitFor(pt: Zcu.PerThread, unit: AnalUnit) error{AnalysisFail}!void {
     me.stats.claim_waits += 1;
     s.claim_mutex.lockUncancelable(io);
     defer s.claim_mutex.unlock(io);
-    while (ownerIfRunning(s, unit) != null) s.claim_cond.waitUncancelable(io, &s.claim_mutex);
+    s.sleepers += 1;
+    me.sleeping_on = unit;
+    while (ownerIfRunning(s, unit) != null) me.wake.waitUncancelable(io, &s.claim_mutex);
+    me.sleeping_on = null;
+    s.sleepers -= 1;
     me.stats.claim_wait_ns += nsSince(io, start);
 }
 
@@ -514,9 +560,8 @@ pub fn endUnit(pt: Zcu.PerThread, unit: AnalUnit, failed: bool) void {
         }
         return;
     }
-    const io = zcu.comp.io;
-    s.claim_mutex.lockUncancelable(io);
-    defer s.claim_mutex.unlock(io);
+    lockClaims(zcu);
+    defer unlockClaims(zcu);
     const entry = s.claims.getPtr(unit).?;
     assert(entry.owner == pt.tid);
     if (t.deferring) {
@@ -526,7 +571,7 @@ pub fn endUnit(pt: Zcu.PerThread, unit: AnalUnit, failed: bool) void {
     } else {
         entry.state = if (failed) .done_failed else .done_ok;
     }
-    s.claim_cond.broadcast(io);
+    wakeSleepers(zcu, unit);
     // Last step, after the claim entry (#11): a reader that sees the bit sees everything the
     // unit wrote. Failed and deferred units keep going through the table.
     if (!failed and !t.deferring) s.done_bits.setDone(zcu.gpa, unit) catch zcu.comp.setAllocFailure();
@@ -565,7 +610,10 @@ pub fn claimImplicit(pt: Zcu.PerThread, unit: AnalUnit) Allocator.Error!bool {
 pub fn noteQueued(zcu: *Zcu, unit: AnalUnit) void {
     const s = &zcu.sema;
     if (!s.active) return;
-    if (InternPool.wip_depth == 0) return;
+    if (InternPool.wip_depth == 0) {
+        s.ready_added +|= 1;
+        return;
+    }
     const tid = current_tid;
     s.claims.put(zcu.gpa, unit, .{ .state = .held, .owner = tid }) catch {
         zcu.comp.setAllocFailure();
@@ -580,15 +628,16 @@ fn releaseHeld(pt: Zcu.PerThread) Allocator.Error!void {
     const t = thread(zcu, pt.tid);
     if (t.held.items.len == 0 or InternPool.wip_depth > 0) return;
     const s = &zcu.sema;
-    const io = zcu.comp.io;
-    s.claim_mutex.lockUncancelable(io);
-    defer s.claim_mutex.unlock(io);
+    lockClaims(zcu);
+    defer unlockClaims(zcu);
     for (t.held.items) |unit| {
         const entry = s.claims.get(unit) orelse continue;
-        if (entry.state == .held and entry.owner == pt.tid) _ = s.claims.remove(unit);
+        if (entry.state != .held or entry.owner != pt.tid) continue;
+        assert(s.claims.remove(unit));
+        s.ready_added +|= 1;
+        wakeSleepers(zcu, unit);
     }
     t.held.clearRetainingCapacity();
-    s.claim_cond.broadcast(io);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -684,37 +733,12 @@ fn workerMain(zcu: *Zcu, run: UnitRunner) void {
 fn workerLoop(pt: Zcu.PerThread, run: UnitRunner) void {
     current_tid = pt.tid;
     const zcu = pt.zcu;
-    const s = &zcu.sema;
-    const io = zcu.comp.io;
     const t = thread(zcu, pt.tid);
 
+    var finished: ?AnalUnit = null;
     while (true) { // ends when `s.done` is set: no unit ready and none in flight
-        const unit: AnalUnit = blk: {
-            s.claim_mutex.lockUncancelable(io);
-            defer s.claim_mutex.unlock(io);
-            const idle_start: Io.Timestamp = .now(io, .awake);
-            while (true) {
-                if (s.done) return;
-                if (pickReady(zcu)) |unit| {
-                    s.claims.put(zcu.gpa, unit, .{ .state = .picked, .owner = pt.tid }) catch {
-                        zcu.comp.setAllocFailure();
-                        s.done = true;
-                        s.claim_cond.broadcast(io);
-                        return;
-                    };
-                    s.in_flight += 1;
-                    t.stats.idle_ns += nsSince(io, idle_start);
-                    break :blk unit;
-                }
-                if (s.in_flight == 0) {
-                    s.done = true;
-                    s.claim_cond.broadcast(io);
-                    return;
-                }
-                s.claim_cond.waitUncancelable(io, &s.claim_mutex);
-            }
-        };
-
+        // One critical section ends the previous unit and picks the next.
+        const unit = nextUnit(pt, finished) orelse return;
         run(pt, unit) catch |err| switch (err) {
             error.OutOfMemory => zcu.comp.setAllocFailure(),
             error.Canceled => {},
@@ -722,16 +746,50 @@ fn workerLoop(pt: Zcu.PerThread, run: UnitRunner) void {
         assert(t.in_progress.count() == 0);
         t.deferring = false;
         releaseHeld(pt) catch zcu.comp.setAllocFailure();
-
-        s.claim_mutex.lockUncancelable(io);
-        defer s.claim_mutex.unlock(io);
-        // A picked unit that turned out not to need analysis was never claimed as running.
-        if (s.claims.getPtr(unit)) |entry| {
-            if (entry.state == .picked) entry.state = .done_ok;
-        }
-        s.in_flight -= 1;
-        s.claim_cond.broadcast(io);
+        finished = unit;
     }
+}
+
+/// Marks `finished` done and picks a ready unit, sleeping while there is none. Returns `null` when
+/// the run is over.
+fn nextUnit(pt: Zcu.PerThread, finished: ?AnalUnit) ?AnalUnit {
+    const zcu = pt.zcu;
+    const s = &zcu.sema;
+    const io = zcu.comp.io;
+    const t = thread(zcu, pt.tid);
+
+    lockClaims(zcu);
+    defer unlockClaims(zcu);
+    if (finished) |unit| {
+        // A picked unit that turned out not to need analysis was never claimed as running.
+        if (s.claims.getPtr(unit)) |entry| if (entry.state == .picked) {
+            entry.state = .done_ok;
+            wakeSleepers(zcu, unit);
+        };
+        assert(s.in_flight > 0);
+        s.in_flight -= 1;
+    }
+    var idle_start: ?Io.Timestamp = null;
+    defer if (idle_start) |start| {
+        t.stats.idle_ns += nsSince(io, start);
+    };
+    while (!s.done) {
+        if (pickReady(zcu)) |unit| {
+            if (s.claims.put(zcu.gpa, unit, .{ .state = .picked, .owner = pt.tid })) |_| {
+                s.in_flight += 1;
+                return unit;
+            } else |err| switch (err) {
+                error.OutOfMemory => zcu.comp.setAllocFailure(),
+            }
+            break;
+        }
+        if (s.in_flight == 0) break;
+        if (idle_start == null) idle_start = .now(io, .awake);
+        s.ready_cond.waitUncancelable(io, &s.claim_mutex);
+    }
+    s.done = true;
+    s.ready_added = std.math.maxInt(u32);
+    return null;
 }
 
 // ---------------------------------------------------------------------------------------------

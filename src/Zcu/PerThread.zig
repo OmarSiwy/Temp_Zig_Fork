@@ -4649,6 +4649,7 @@ pub fn uavValue(pt: Zcu.PerThread, val: Value) Zcu.SemaError!Value {
 pub fn addDependency(pt: Zcu.PerThread, unit: AnalUnit, dependee: InternPool.Dependee) Allocator.Error!void {
     const zcu = pt.zcu;
     const gpa = zcu.comp.gpa;
+    if (!zcu.comp.config.incremental) return; // dependencies are only used by later updates
     // The dependency lists are global. While analysis threads run they share the side lock
     // with `resetUnit`, which removes from the same lists.
     Zcu.SemaParallel.lockSide(zcu);

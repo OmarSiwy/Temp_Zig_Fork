@@ -27,7 +27,7 @@ claim_wait_ns: u64 = 0,
 deferrals: u64 = 0,
 /// Waits for a type or file another thread is still building.
 wip_waits: u64 = 0,
-/// Time spent waiting for the shared ready queue while it was empty.
+/// Time spent waiting for a ready unit, including for the lock on the ready queue.
 idle_ns: u64 = 0,
 /// Codegen tasks that ran on the analysis thread because the pool was full.
 inline_codegen: u64 = 0,
