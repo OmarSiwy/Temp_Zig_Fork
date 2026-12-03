@@ -1030,7 +1030,7 @@ pub fn requeueDeferred(zcu: *Zcu) Allocator.Error!bool {
     log.debug("serial tail: retrying {d} units", .{s.deferred.items.len});
     for (s.deferred.items) |unit| {
         zcu.resetUnit(unit);
-        _ = zcu.global_assembly.swapRemove(unit);
+        if (zcu.global_assembly.fetchSwapRemove(unit)) |kv| gpa.free(kv.value);
         if (zcu.outdated.contains(unit)) continue;
         try zcu.outdated.put(gpa, unit, 0);
         switch (unit.unwrap()) {
