@@ -12622,40 +12622,85 @@ pub fn unwrapCoercedFunc(ip: *const InternPool, index: Index) Index {
     };
 }
 
+/// The mutex to hold while writing elements of `tid`'s `extra` list in place, unless the calling
+/// thread is `tid` itself. Without it, a write that races with `tid` growing the list lands in the
+/// old buffer and is lost. This is a leaf lock, except that a `maps` mutex may be taken under it.
+pub fn extraMutex(ip: *InternPool, tid: Zcu.PerThread.Id) *Io.Mutex {
+    return &ip.getLocal(tid).mutate.extra.mutex;
+}
+
+/// Performs `slice.get(ip)[index] = value` under `extraMutex`. `slice` is any of the types which
+/// refer to a range of `extra`, such as `Index.Slice`. Type resolution must use this, because the
+/// type may belong to another thread.
+pub fn setElem(
+    ip: *InternPool,
+    io: Io,
+    slice: anytype,
+    index: usize,
+    value: std.meta.Elem(@TypeOf(slice.get(ip))),
+) void {
+    const mutex = ip.extraMutex(slice.tid);
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    slice.get(ip)[index] = value;
+}
+
+/// Empties `map`, keeping its capacity. Takes the `maps` mutex, see `extraMutex`.
+pub fn clearMap(ip: *InternPool, io: Io, map: MapIndex) void {
+    const mutex = &ip.getLocal(map.unwrap(ip).tid).mutate.maps.mutex;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    map.get(ip).clearRetainingCapacity();
+}
+
 /// Puts `name` into `names_slice` at the next index (that being the current length of `map`).
 /// Also inserts the name into `map`. If there is an existing field with this name, its index
 /// is returned. Otherwise, `null` is returned.
 pub fn addFieldName(
     ip: *InternPool,
+    io: Io,
     names: NullTerminatedString.Slice,
     map: MapIndex,
     name: NullTerminatedString,
 ) ?u32 {
-    const m = map.get(ip);
-    const field_idx = m.count();
-    const names_slice = names.get(ip);
-    names_slice[field_idx] = name;
-    const adapter: NullTerminatedString.Adapter = .{ .strings = names_slice[0..field_idx] };
-    const gop = m.getOrPutAssumeCapacityAdapted(name, adapter);
-    if (gop.found_existing) return @intCast(gop.index);
-    assert(gop.index == field_idx);
-    return null;
+    return ip.addFieldMapElem(io, names, map, name);
 }
 
 /// Like `addFieldName`, but instead of adding a field name to a struct, union, or enum, adds a
 /// field tag value for an enum.
 pub fn addFieldTagValue(
     ip: *InternPool,
+    io: Io,
     values: Index.Slice,
     map: MapIndex,
     value: Index,
 ) ?u32 {
+    return ip.addFieldMapElem(io, values, map, value);
+}
+
+fn addFieldMapElem(ip: *InternPool, io: Io, slice: anytype, map: MapIndex, elem: anytype) ?u32 {
+    // Both the elements and the map's header may belong to another thread.
+    const extra_mutex = ip.extraMutex(slice.tid);
+    extra_mutex.lockUncancelable(io);
+    defer extra_mutex.unlock(io);
+    const maps_mutex = &ip.getLocal(map.unwrap(ip).tid).mutate.maps.mutex;
+    maps_mutex.lockUncancelable(io);
+    defer maps_mutex.unlock(io);
+
     const m = map.get(ip);
     const field_idx = m.count();
-    const values_slice = values.get(ip);
-    values_slice[field_idx] = value;
-    const adapter: Index.Adapter = .{ .indexes = values_slice[0..field_idx] };
-    const gop = m.getOrPutAssumeCapacityAdapted(value, adapter);
+    const elems = slice.get(ip);
+    elems[field_idx] = elem;
+    const adapter: switch (@TypeOf(elem)) {
+        NullTerminatedString => NullTerminatedString.Adapter,
+        Index => Index.Adapter,
+        else => unreachable,
+    } = switch (@TypeOf(elem)) {
+        NullTerminatedString => .{ .strings = elems[0..field_idx] },
+        Index => .{ .indexes = elems[0..field_idx] },
+        else => comptime unreachable,
+    };
+    const gop = m.getOrPutAssumeCapacityAdapted(elem, adapter);
     if (gop.found_existing) return @intCast(gop.index);
     assert(gop.index == field_idx);
     return null;

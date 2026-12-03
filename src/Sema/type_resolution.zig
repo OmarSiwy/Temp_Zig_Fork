@@ -215,13 +215,13 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
     defer block.instructions.deinit(gpa);
 
     // There may be old field names in here from a previous update.
-    struct_obj.field_name_map.get(ip).clearRetainingCapacity();
+    ip.clearMap(io, struct_obj.field_name_map);
 
     if (struct_obj.is_reified) {
         // The field names are populated, but we haven't checked for duplicates (nor populated the map) yet.
         for (0..struct_obj.field_names.len) |field_index| {
             const name = struct_obj.field_names.get(ip)[field_index];
-            if (ip.addFieldName(struct_obj.field_names, struct_obj.field_name_map, name)) |prev_field_index| {
+            if (ip.addFieldName(io, struct_obj.field_names, struct_obj.field_name_map, name)) |prev_field_index| {
                 return sema.failWithOwnedErrorMsg(&block, msg: {
                     const src = block.builtinCallArgSrc(.zero, 2);
                     const msg = try sema.errMsg(src, "duplicate struct field '{f}' at index '{d}", .{ name.fmt(ip), field_index });
@@ -242,7 +242,12 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
 
         // Likewise, comptime bits may be set. We clear them all first because it avoids needing
         // "unset bit with AND" logic below (instead we only need the "set bit with OR" case).
-        @memset(struct_obj.field_is_comptime_bits.getAll(ip), 0);
+        {
+            const mutex = ip.extraMutex(struct_obj.field_is_comptime_bits.tid);
+            mutex.lockUncancelable(io);
+            defer mutex.unlock(io);
+            @memset(struct_obj.field_is_comptime_bits.getAll(ip), 0);
+        }
 
         const zir_struct = sema.code.getStructDecl(zir_index);
         var field_it = zir_struct.iterateFields();
@@ -251,12 +256,15 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
             {
                 const name_slice = sema.code.nullTerminatedString(zir_field.name);
                 const name = try ip.getOrPutString(gpa, io, pt.tid, name_slice, .no_embedded_nulls);
-                assert(ip.addFieldName(struct_obj.field_names, struct_obj.field_name_map, name) == null); // AstGen validated this for us
+                assert(ip.addFieldName(io, struct_obj.field_names, struct_obj.field_name_map, name) == null); // AstGen validated this for us
             }
 
             if (zir_field.is_comptime) {
                 const bit_bag_index = zir_field.idx / 32;
                 const mask = @as(u32, 1) << @intCast(zir_field.idx % 32);
+                const mutex = ip.extraMutex(struct_obj.field_is_comptime_bits.tid);
+                mutex.lockUncancelable(io);
+                defer mutex.unlock(io);
                 struct_obj.field_is_comptime_bits.getAll(ip)[bit_bag_index] |= mask;
                 any_comptime_fields = true;
             }
@@ -273,7 +281,7 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
                     const type_ref = try sema.resolveInlineBody(&block, zir_field.type_body, zir_index);
                     break :field_ty try sema.analyzeAsType(&block, field_ty_src, .struct_field_types, type_ref);
                 };
-                struct_obj.field_types.get(ip)[zir_field.idx] = field_ty.toIntern();
+                ip.setElem(io, struct_obj.field_types, zir_field.idx, field_ty.toIntern());
             }
 
             if (struct_obj.field_aligns.len == 0) {
@@ -291,7 +299,7 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
                     const align_ref = try sema.resolveInlineBody(&block, align_body, zir_index);
                     break :a try sema.analyzeAsAlign(&block, field_align_src, align_ref);
                 };
-                struct_obj.field_aligns.get(ip)[zir_field.idx] = field_align;
+                ip.setElem(io, struct_obj.field_aligns, zir_field.idx, field_align);
             }
         }
 
@@ -396,13 +404,13 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
         align_out.* = field_align;
         if (struct_obj.field_is_comptime_bits.get(ip, field_idx)) {
             assert(struct_obj.layout == .auto); // comptime fields not allowed in extern or bitpack structs
-            struct_obj.field_runtime_order.get(ip)[field_idx] = .omitted; // comptime fields are not in the runtime order
+            ip.setElem(io, struct_obj.field_runtime_order, field_idx, .omitted); // comptime fields are not in the runtime order
             any_comptime_fields = true;
             continue; // `comptime` fields do not contribute to the struct layout
         }
         struct_align = struct_align.maxStrict(field_align);
         if (struct_obj.layout == .auto) {
-            struct_obj.field_runtime_order.get(ip)[field_idx] = @fromBackingInt(@intCast(field_idx));
+            ip.setElem(io, struct_obj.field_runtime_order, field_idx, @fromBackingInt(@intCast(field_idx)));
         }
         switch (field_ty.classify(zcu)) {
             .one_possible_value => {},
@@ -431,6 +439,9 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
     }
 
     if (struct_obj.layout == .auto) {
+        const mutex = ip.extraMutex(struct_obj.field_runtime_order.tid);
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
         const runtime_order = struct_obj.field_runtime_order.get(ip);
         // This logic does not reorder fields; it only moves the omitted ones to the end so that logic
         // elsewhere does not need to special-case. TODO: support field reordering in all the backends!
@@ -474,7 +485,7 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
     while (runtime_order_it.next()) |field_idx| {
         const field_ty: Type = .fromInterned(struct_obj.field_types.get(ip)[field_idx]);
         const offset = resolved_field_aligns[field_idx].forward(cur_offset);
-        struct_obj.field_offsets.get(ip)[field_idx] = @truncate(offset); // truncate because the overflow is handled below
+        ip.setElem(io, struct_obj.field_offsets, field_idx, @truncate(offset)); // truncate because the overflow is handled below
         // A SPIR-V `runtime_array` always trails the struct and
         // contributes nothing to the struct's static size.
         const field_size = if (field_ty.isSpirvRuntimeArray(zcu)) 0 else field_ty.abiSize(zcu);
@@ -684,6 +695,7 @@ fn resolveStructDefaultsInner(
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
+    const io = comp.io;
     const gpa = comp.gpa;
     const ip = &zcu.intern_pool;
 
@@ -714,7 +726,7 @@ fn resolveStructDefaultsInner(
             .r = .{ .simple = .struct_field_default_value },
         } };
         const default_body = zir_field.default_body orelse {
-            struct_obj.field_defaults.get(ip)[zir_field.idx] = .none;
+            ip.setElem(io, struct_obj.field_defaults, zir_field.idx, .none);
             continue;
         };
         const field_ty: Type = .fromInterned(field_types[zir_field.idx]);
@@ -730,7 +742,7 @@ fn resolveStructDefaultsInner(
             const field_name = struct_obj.field_names.get(ip)[zir_field.idx];
             return sema.failWithContainsReferenceToComptimeVar(block, default_val_src, field_name, "field default value", default_val);
         }
-        struct_obj.field_defaults.get(ip)[zir_field.idx] = default_val.toIntern();
+        ip.setElem(io, struct_obj.field_defaults, zir_field.idx, default_val.toIntern());
     }
 }
 
@@ -913,7 +925,7 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
                 const type_ref = try sema.resolveInlineBody(&block, type_body, zir_index);
                 break :field_ty try sema.analyzeAsType(&block, field_ty_src, .union_field_types, type_ref);
             };
-            union_obj.field_types.get(ip)[zir_field.idx] = field_ty.toIntern();
+            ip.setElem(io, union_obj.field_types, zir_field.idx, field_ty.toIntern());
 
             const field_align_src = block.src(.{ .container_field_align = zir_field.idx });
             const explicit_field_align: Alignment = a: {
@@ -928,7 +940,7 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
                 break :a try sema.analyzeAsAlign(&block, field_align_src, align_ref);
             };
             if (union_obj.field_aligns.len != 0) {
-                union_obj.field_aligns.get(ip)[zir_field.idx] = explicit_field_align;
+                ip.setElem(io, union_obj.field_aligns, zir_field.idx, explicit_field_align);
             } else {
                 assert(explicit_field_align == .none);
             }
@@ -1300,17 +1312,22 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
     defer block.instructions.deinit(gpa);
 
     // There may be old field names in the map from a previous update.
-    enum_obj.field_name_map.get(ip).clearRetainingCapacity();
+    ip.clearMap(io, enum_obj.field_name_map);
 
     if (maybe_parent_union_obj) |*union_obj| {
         if (union_obj.is_reified) {
             // In the case of reification, the union stores the field names, just for us to copy.
-            @memcpy(enum_obj.field_names.get(ip), union_obj.reified_field_names.get(ip));
+            {
+                const mutex = ip.extraMutex(enum_obj.field_names.tid);
+                mutex.lockUncancelable(io);
+                defer mutex.unlock(io);
+                @memcpy(enum_obj.field_names.get(ip), union_obj.reified_field_names.get(ip));
+            }
             // The list of field names is now populated, but we haven't checked for duplicates yet,
             // nor have we populated the hash map.
             for (0..enum_obj.field_names.len) |field_index| {
                 const name = enum_obj.field_names.get(ip)[field_index];
-                if (ip.addFieldName(enum_obj.field_names, enum_obj.field_name_map, name)) |prev_field_index| {
+                if (ip.addFieldName(io, enum_obj.field_names, enum_obj.field_name_map, name)) |prev_field_index| {
                     return sema.failWithOwnedErrorMsg(&block, msg: {
                         const src = block.builtinCallArgSrc(.zero, 2);
                         const msg = try sema.errMsg(src, "duplicate union field '{f}' at index '{d}", .{ name.fmt(ip), field_index });
@@ -1328,7 +1345,7 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
             for (zir_union.field_names) |zir_field_name| {
                 const name_slice = sema.code.nullTerminatedString(zir_field_name);
                 const name = try ip.getOrPutString(gpa, io, pt.tid, name_slice, .no_embedded_nulls);
-                assert(ip.addFieldName(enum_obj.field_names, enum_obj.field_name_map, name) == null); // AstGen validated this for us
+                assert(ip.addFieldName(io, enum_obj.field_names, enum_obj.field_name_map, name) == null); // AstGen validated this for us
             }
         }
     } else {
@@ -1336,7 +1353,7 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
             // The field names are populated, but we haven't checked for duplicates (nor populated the map) yet.
             for (0..enum_obj.field_names.len) |field_index| {
                 const name = enum_obj.field_names.get(ip)[field_index];
-                if (ip.addFieldName(enum_obj.field_names, enum_obj.field_name_map, name)) |prev_field_index| {
+                if (ip.addFieldName(io, enum_obj.field_names, enum_obj.field_name_map, name)) |prev_field_index| {
                     return sema.failWithOwnedErrorMsg(&block, msg: {
                         const src = block.builtinCallArgSrc(.zero, 2);
                         const msg = try sema.errMsg(src, "duplicate enum field '{f}' at index '{d}'", .{ name.fmt(ip), field_index });
@@ -1353,7 +1370,7 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
             for (zir_enum.field_names) |zir_field_name| {
                 const name_slice = sema.code.nullTerminatedString(zir_field_name);
                 const name = try ip.getOrPutString(gpa, io, pt.tid, name_slice, .no_embedded_nulls);
-                assert(ip.addFieldName(enum_obj.field_names, enum_obj.field_name_map, name) == null); // AstGen validated this for us
+                assert(ip.addFieldName(io, enum_obj.field_names, enum_obj.field_name_map, name) == null); // AstGen validated this for us
             }
         }
     }
@@ -1447,7 +1464,7 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
     };
 
     // There may be old field values in here from a previous update.
-    field_value_map.get(ip).clearRetainingCapacity();
+    ip.clearMap(io, field_value_map);
 
     // Map the enum (or union) decl instruction to provide the tag type as the result type
     try sema.inst_map.ensureSpaceForInstructions(gpa, &.{zir_index});
@@ -1473,13 +1490,13 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
                     .r = .{ .simple = .enum_field_values },
                 } };
                 const value_body = zir_field.value_body orelse {
-                    enum_obj.field_values.get(ip)[zir_field.idx] = .none;
+                    ip.setElem(io, enum_obj.field_values, zir_field.idx, .none);
                     continue;
                 };
                 const uncoerced = try sema.resolveInlineBody(&block, value_body, zir_index);
                 const coerced = try sema.coerce(&block, int_tag_ty, uncoerced, field_val_src);
                 const val = try sema.resolveConstDefinedValue(&block, field_val_src, coerced, null);
-                enum_obj.field_values.get(ip)[zir_field.idx] = val.toIntern();
+                ip.setElem(io, enum_obj.field_values, zir_field.idx, val.toIntern());
             }
         }
     } else if (enum_obj.is_reified) {
@@ -1497,13 +1514,13 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
                 .r = .{ .simple = .enum_field_values },
             } };
             const value_body = zir_field.value_body orelse {
-                enum_obj.field_values.get(ip)[zir_field.idx] = .none;
+                ip.setElem(io, enum_obj.field_values, zir_field.idx, .none);
                 continue;
             };
             const uncoerced = try sema.resolveInlineBody(&block, value_body, zir_index);
             const coerced = try sema.coerce(&block, int_tag_ty, uncoerced, field_val_src);
             const val = try sema.resolveConstDefinedValue(&block, field_val_src, coerced, null);
-            enum_obj.field_values.get(ip)[zir_field.idx] = val.toIntern();
+            ip.setElem(io, enum_obj.field_values, zir_field.idx, val.toIntern());
         }
     }
 
@@ -1522,7 +1539,7 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
             if (field_idx == 0) {
                 // Implicit value is 0, which is valid for every integer type.
                 const val = (try pt.intValue(int_tag_ty, 0)).toIntern();
-                enum_obj.field_values.get(ip)[field_idx] = val;
+                ip.setElem(io, enum_obj.field_values, field_idx, val);
                 break :val val;
             }
             // Implicit non-initial value: take the previous field value and add one.
@@ -1535,10 +1552,10 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
                 .{ result.val.fmtValueSema(sema), int_tag_ty.fmt(zcu) },
             );
             const val = result.val.toIntern();
-            enum_obj.field_values.get(ip)[field_idx] = val;
+            ip.setElem(io, enum_obj.field_values, field_idx, val);
             break :val val;
         };
-        if (ip.addFieldTagValue(enum_obj.field_values, field_value_map, field_val)) |prev_field_index| {
+        if (ip.addFieldTagValue(io, enum_obj.field_values, field_value_map, field_val)) |prev_field_index| {
             return sema.failWithOwnedErrorMsg(&block, msg: {
                 const prev_field_val_src = block.src(.{ .container_field_value = prev_field_index });
                 const msg = try sema.errMsg(field_val_src, "enum tag value '{f}' for field '{f}' already taken", .{
