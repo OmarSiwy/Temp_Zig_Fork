@@ -28,13 +28,56 @@ bad() {
 skip() { echo "skip $*"; }
 
 # $1: compiler, $2: build-exe, build-lib or build-obj, $3: output path. The rest are options.
-build() {
+# Leaves the choice of backend to the compiler.
+build_any() {
     compiler=$1
     command=$2
     out=$3
     shift 3
     "$compiler" "$command" --zig-lib-dir "$lib" --global-cache-dir "$tmp/global" --cache-dir "$tmp/local" \
-        -fllvm -j9 -femit-bin="$out" "$@" >"$tmp/build.log" 2>&1
+        -j9 -femit-bin="$out" "$@" >"$tmp/build.log" 2>&1
+}
+build() {
+    compiler=$1
+    command=$2
+    out=$3
+    shift 3
+    build_any "$compiler" "$command" "$out" -fllvm "$@"
+}
+# $1: text that the compiler must print when it rejects the options that follow.
+rejects() {
+    want=$1
+    shift
+    label="rejected: $*"
+    if build_any "$zig" build-exe "$tmp/exe" "$@" "$parts/inline_main.zig"; then
+        bad "$label (it built)"
+    elif grep -q -e "$want" "$tmp/build.log"; then
+        ok "$label"
+    else
+        bad "$label (other message: $(head -1 "$tmp/build.log"))"
+    fi
+}
+# Builds both test programs with 4 parts and the options given, with 1 and 4 analysis threads, in
+# Debug and ReleaseFast. Each must print what it prints without LTO and with one part.
+many_parts() {
+    for mode in Debug ReleaseFast; do
+        for threads in 1 4; do
+            label="4 parts, $* $mode threads=$threads"
+            if build "$zig" build-exe "$tmp/exe" -O$mode -fllvm-parts=4 --sema-threads=$threads "$@" \
+                "$parts/main.zig" && "$tmp/exe" 2>"$tmp/actual" && cmp -s "$tmp/expected" "$tmp/actual"; then
+                ok "$label"
+            else
+                bad "$label"
+            fi
+            if build "$zig" build-exe "$tmp/exe" -O$mode -fllvm-parts=4 --sema-threads=$threads "$@" \
+                "$dir/main.zig" "$dir/add.c" && "$tmp/exe" 2>"$tmp/actual" &&
+                cmp -s "$tmp/expected_c" "$tmp/actual"; then
+                ok "$label, with C"
+            else
+                bad "$label, with C"
+            fi
+        done
+    done
 }
 lto_flag() {
     case $1 in
@@ -136,6 +179,30 @@ else
             fi
         done
     done
+fi
+
+# 5. `-flto` selects the LLVM backend. A Debug build used to pick the self-hosted one and fail an
+# assertion in the linker.
+if build_any "$zig" build-exe "$tmp/exe" -flto "$parts/main.zig" && "$tmp/exe" 2>"$tmp/actual" &&
+    cmp -s "$tmp/expected" "$tmp/actual"; then
+    ok "-flto in Debug without -fllvm"
+else
+    bad "-flto in Debug without -fllvm"
+fi
+rejects 'LTO requires the LLVM backend' -flto -fno-llvm
+rejects 'contradict' -flto=full -fllvm-split=thin
+rejects 'contradict' -flto=thin -fllvm-parts=4 -fllvm-split=codegen
+rejects 'expected codegen or thin' -fllvm-split=both
+
+# 6. Full LTO with several parts: they are joined into the one module that the linker gets with one
+# part, so LTO no longer costs the analysis threads.
+many_parts -flto=full
+if build "$zig" build-exe "$tmp/exe" -OReleaseFast -flto=full -fllvm-parts=4 --sema-threads=4 \
+    --debug-sema-stats "$parts/main.zig" &&
+    awk '$1 == "claims" && $2 > 0 { found = 1 } END { exit !found }' "$tmp/build.log"; then
+    ok "4 parts, -flto=full: analysis ran on several threads"
+else
+    bad "4 parts, -flto=full: no unit was claimed, so analysis ran on one thread"
 fi
 
 exit $fail

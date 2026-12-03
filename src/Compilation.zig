@@ -261,6 +261,8 @@ emit_bin: ?[]const u8,
 emit_asm: ?[]const u8,
 /// Requested number of LLVM parts (`-fllvm-parts`, issue #9). See `llvmPartCount`.
 llvm_parts: u32,
+/// `-fllvm-split`, if given. See `llvmSplit`.
+llvm_split: ?LlvmSplit,
 /// Non-`null` iff we are emitting an implib.
 /// Does not change for the lifetime of this `Compilation`.
 /// Cwd-relative if `cache_use == .none`. Otherwise, relative to our subdirectory in the cache.
@@ -1554,6 +1556,8 @@ pub const CreateOptions = struct {
     sema_config: Zcu.SemaParallel.Config = .{},
     /// `-fllvm-parts=N` (issue #9). 1 keeps one LLVM object.
     llvm_parts: u32 = 1,
+    /// `-fllvm-split` (issue #9). `null` lets `-flto` decide.
+    llvm_split: ?LlvmSplit = null,
     /// Normally when you create a `Compilation`, Zig will automatically build
     /// and link in required dependencies, such as compiler-rt and libc. When
     /// building such dependencies themselves, this flag must be set to avoid
@@ -1964,6 +1968,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
         if (options.debug_compiler_runtime_libs) |mode| cache.hash.add(mode);
         // Upstream has no such option, so leave the hash alone unless it is used.
         if (options.llvm_parts > 1) cache.hash.add(options.llvm_parts);
+        if (options.llvm_split) |split| cache.hash.add(split);
         // The actual emit paths don't matter. They're only user-specified if we aren't using the
         // cache! However, it does matter whether the files are emitted at all.
         cache.hash.add(options.emit_bin != .no);
@@ -2178,6 +2183,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .emit_bin = try options.emit_bin.resolve(arena, &options, .bin),
             .emit_asm = try options.emit_asm.resolve(arena, &options, .@"asm"),
             .llvm_parts = options.llvm_parts,
+            .llvm_split = options.llvm_split,
             .emit_implib = try options.emit_implib.resolve(arena, &options, .implib),
             .emit_llvm_ir = try options.emit_llvm_ir.resolve(arena, &options, .llvm_ir),
             .emit_llvm_bc = try options.emit_llvm_bc.resolve(arena, &options, .llvm_bc),
@@ -2650,19 +2656,21 @@ pub fn clearMiscFailures(comp: *Compilation) void {
 /// only where that is always safe:
 /// - executables and shared libraries, which Zig links itself, so the hidden symbols that the parts
 ///   share never leave the output;
-/// - no LTO (the output is bitcode), no `-femit-asm` (one assembly file);
+/// - no `-femit-asm` (one assembly file);
 /// - not ReleaseSmall, whose size passes work best on one module;
 /// - not incremental: a part cannot tell which of its declarations other parts stopped using;
 /// - no fuzz instrumentation: it needs two sections of one object to be in the same order;
 /// - no `-fopt-bisect-limit`, which counts passes in one global counter;
 /// - not the GPU targets, where exports rename their target instead of adding an alias.
 ///
+/// LTO does not limit the parts: analysis threads need several builders whatever happens to the
+/// modules afterwards. `joinLlvmParts` says what does happen.
+///
 /// Module-level assembly is only known after analysis. See `joinLlvmParts` and `zcuObjectPaths`.
 pub fn llvmPartCount(comp: *const Compilation) u32 {
     if (comp.llvm_parts <= 1) return 1;
     if (!build_options.have_llvm) return 1;
     if (!comp.config.use_llvm or !comp.config.use_lib_llvm) return 1;
-    if (comp.config.lto != .none) return 1;
     if (comp.config.incremental) return 1;
     if (comp.config.any_fuzz or comp.config.san_cov_trace_pc_guard) return 1;
     if (comp.llvm_opt_bisect_limit >= 0) return 1;
@@ -2684,34 +2692,59 @@ pub fn llvmPartCount(comp: *const Compilation) u32 {
     return @min(comp.llvm_parts, max_llvm_parts);
 }
 
+/// Where a build with several LLVM parts is cut for optimization (`-fllvm-split`, issue #9).
+/// `-fllvm-split` is what Zig does to its own code; `-flto` is what the linker does to everything.
+pub const LlvmSplit = enum {
+    /// Release modes optimize the program as one module and split it for code generation only.
+    codegen,
+    /// Each part is optimized on its own, importing from the others through ThinLTO summaries.
+    thin,
+};
+
+/// `-fllvm-split`, or what `-flto` implies: with `-flto=thin` each part is a thin module for the
+/// linker. Means nothing with one part.
+pub fn llvmSplit(comp: *const Compilation) LlvmSplit {
+    return comp.llvm_split orelse if (comp.config.lto == .thin) .thin else .codegen;
+}
+
 /// Whether the LLVM parts are joined into one module before LLVM optimizes it. If not, each is
-/// compiled to its own object file.
+/// compiled on its own, to an object file or, with LTO, to a bitcode file.
 ///
-/// In Debug, LLVM optimizes nothing across functions, so the machine code of a function does not
-/// depend on what else is in its module. In the other modes it does, so the optimizer always gets the
-/// whole program. The other conditions are outputs that describe one module, builds without an object
-/// file, and module-level assembly, which can define macros, aliases and section state that other
-/// symbols depend on.
+/// Always joined: builds without an object file, outputs that describe one module, and programs with
+/// module-level assembly, which can define macros, aliases and section state that other symbols
+/// depend on. Otherwise:
+///
+/// | `-flto` | Debug                        | ReleaseFast, ReleaseSafe                         |
+/// |---------|------------------------------|--------------------------------------------------|
+/// | none    | not joined: LLVM optimizes   | joined, optimized whole, split again for code    |
+/// |         | nothing across functions     | generation (`-fllvm-split=codegen`)              |
+/// | full    | joined: the linker gets the one module it gets with one part                    |
+/// | thin    | not joined: the linker imports across the parts and the C objects               |
 fn joinLlvmParts(comp: *const Compilation, zcu: *const Zcu) bool {
-    return zcu.llvm_object_basename == null or
-        comp.root_mod.optimize_mode != .debug or
-        zcu.global_assembly.count() != 0 or
-        comp.emit_llvm_ir != null or
-        comp.emit_llvm_bc != null or
-        comp.time_report != null or
-        debugLogScopeEnabled("opt-llvm-ir");
+    if (zcu.llvm_object_basename == null) return true;
+    if (zcu.global_assembly.count() != 0) return true;
+    if (comp.emit_llvm_ir != null or comp.emit_llvm_bc != null) return true;
+    if (comp.time_report != null or debugLogScopeEnabled("opt-llvm-ir")) return true;
+    return switch (comp.config.lto) {
+        .full => true,
+        // `-fllvm-split` cannot say otherwise: `main.zig` rejects the combination.
+        .thin => false,
+        .none => comp.root_mod.optimize_mode != .debug,
+    };
 }
 
 /// The object files LLVM writes for the ZCU, which every linker that consumes LLVM output takes as
-/// inputs. One path, unless `llvmPartCount` allows more and there is no module-level assembly (see
-/// `joinLlvmParts`). Empty if there is no ZCU, or if LLVM emits no object for it.
+/// inputs. With LTO they hold bitcode. One path, unless `llvmPartCount` allows more; then also one
+/// if there is module-level assembly, or if the parts are joined for LTO (see `joinLlvmParts`).
+/// Empty if there is no ZCU, or if LLVM emits no object for it.
 /// Must not be called before analysis is done.
 pub fn zcuObjectPaths(comp: *const Compilation, arena: Allocator) Allocator.Error![]const Cache.Path {
     const zcu = comp.zcu orelse return &.{};
     const basename = zcu.llvm_object_basename orelse return &.{};
     const base = try comp.resolveEmitPathFlush(arena, .temp, basename);
-    const object_count = if (zcu.global_assembly.count() != 0) 1 else comp.llvmPartCount();
-    const paths = try arena.alloc(Cache.Path, object_count);
+    const one_object = zcu.global_assembly.count() != 0 or
+        (comp.config.lto != .none and comp.joinLlvmParts(zcu));
+    const paths = try arena.alloc(Cache.Path, if (one_object) 1 else comp.llvmPartCount());
     assert(paths.len >= 1);
     if (paths.len == 1) {
         paths[0] = base;

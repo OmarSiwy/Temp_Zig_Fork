@@ -52,8 +52,28 @@ orders and 6 runs with 4 threads.
 |---|---|
 | `-freproducible`, `-fno-reproducible` | Sort output at flush so every run writes the same bytes. Default: on with `--sema-threads` above 1, not incremental, and an output format that supports it (`-ofmt=c` so far). |
 | `--name-hash-seed=N` | Changes the hashes in made-up names (difference 5). Only needed if the compiler reports that two different things got the same name. In later incremental updates it appends `_g<update>` to the new name instead of reporting. |
-| `-fllvm-parts=N` | LLVM: build N modules in parallel (at most 16). Debug compiles each to its own object file. ReleaseFast and ReleaseSafe join them, optimize the whole program as one module, then generate machine code in N parts in parallel. Executables and dynamic libraries only; not with LTO, `-femit-asm`, ReleaseSmall, `-fincremental`, fuzzing, `-fopt-bisect-limit` or a GPU target. A program with module-level assembly is joined and compiled as one module. Default 1. |
-| `-fllvm-split=codegen` | Where `-fllvm-parts` splits (the only mode implemented; `thin` is planned). |
+| `-fllvm-parts=N` | LLVM: build N modules in parallel (at most 16). Debug compiles each to its own object file. ReleaseFast and ReleaseSafe join them, optimize the whole program as one module, then generate machine code in N parts in parallel. Executables and dynamic libraries only; not with `-femit-asm`, ReleaseSmall, `-fincremental`, fuzzing, `-fopt-bisect-limit` or a GPU target. A program with module-level assembly is joined and compiled as one module. Default 1. |
+| `-fllvm-split=codegen\|thin` | Where `-fllvm-parts` cuts the program in release modes. See "LTO and splitting". |
+
+## LTO and splitting
+
+`-fllvm-split` is what Zig does to its own code. `-flto` is what the linker does to everything,
+Zig, C and C++ alike, and needs LLD (ELF, COFF, Wasm; not Mach-O). `-flto` selects the LLVM
+backend; `-flto -fno-llvm` is an error.
+
+With `-fllvm-parts=1` every mode is what upstream does. With N parts:
+
+| `-flto` | Debug | ReleaseFast, ReleaseSafe | Files the linker gets |
+|---|---|---|---|
+| none | each part compiled on its own, in parallel | parts joined, optimized as one module, machine code generated in N parts in parallel | N objects |
+| `full` | parts joined; LLD optimizes | parts joined, full pre-link pipeline; LLD optimizes on one thread | 1 bitcode file |
+| `thin` | each part written without a summary; LLD joins them | the same | N bitcode files |
+
+Analysis threads (`--sema-threads`) are usable in every row, because there are N IR builders
+whatever happens to the modules afterwards. `-flto=full -fllvm-split=thin` is an error, and so is
+`-flto=thin -fllvm-split=codegen` with more than one part.
+
+`test/lto/run.sh <zig> [reference-zig]` checks every row.
 
 Environment variables for test harnesses: `ZIG_SEMA_THREADS=N` sets the default of `--sema-threads`,
 and raises the default `-j` to at least N + 1. `ZIG_SEMA_PARALLEL_UPDATE_MIN=N` sets the default of

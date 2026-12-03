@@ -548,7 +548,10 @@ const compile_usage =
     \\  -fllvm-parts=<N>          With LLVM, build N modules in parallel, and generate machine
     \\                            code in parallel. Release modes still optimize the program as
     \\                            one module (exe and dynamic lib only)
-    \\  -fllvm-split=codegen      Where -fllvm-parts splits: after optimization (default)
+    \\  -fllvm-split=[mode]       Where -fllvm-parts splits in release modes
+    \\    codegen                 (default) After the program was optimized as one module
+    \\    thin                    Before: each part is optimized with ThinLTO importing
+    \\                            from the others (the default with -flto=thin)
     \\  -freproducible            With --sema-threads above 1, sort output so that every run
     \\                            writes the same bytes (default where supported)
     \\  -fno-reproducible         Keep output in arrival order
@@ -947,6 +950,7 @@ fn buildOutputType(
     var debug_incremental = false;
     var sema_config: Zcu.SemaParallel.Config = .{};
     var llvm_parts: u32 = 1;
+    var llvm_split: ?Compilation.LlvmSplit = null;
     // Lets test harnesses run every compilation with threads without changing their command
     // lines. The flags below override it.
     if (environ_map.get("ZIG_SEMA_THREADS")) |str| {
@@ -1540,11 +1544,8 @@ fn buildOutputType(
                         };
                         if (llvm_parts < 1) fatal("-fllvm-parts must be at least 1", .{});
                     } else if (mem.cutPrefix(u8, arg, "-fllvm-split=")) |str| {
-                        if (mem.eql(u8, str, "thin")) {
-                            fatal("-fllvm-split=thin is not implemented yet (issue #9, see HANDOFF.md)", .{});
-                        } else if (!mem.eql(u8, str, "codegen")) {
+                        llvm_split = std.meta.stringToEnum(Compilation.LlvmSplit, str) orelse
                             fatal("expected codegen or thin after -fllvm-split=, found {q}", .{str});
-                        }
                     } else if (mem.eql(u8, arg, "-freproducible")) {
                         sema_config.reproducible = true;
                     } else if (mem.eql(u8, arg, "-fno-reproducible")) {
@@ -3714,6 +3715,19 @@ fn buildOutputType(
         }
         if (incremental) fatal("-freproducible cannot be combined with -fincremental (issue #12)", .{});
     }
+    // `-fllvm-split` is what Zig does to its own code, `-flto` is what the linker does to everything
+    // (fork issue #9). Full LTO optimizes one module, and `-flto=thin` needs one thin module per part.
+    if (llvm_split) |split| switch (create_module.resolved_options.lto) {
+        .none => if (split == .thin) {
+            fatal("-fllvm-split=thin without -flto=thin is not implemented yet (issue #9)", .{});
+        },
+        .full => if (split == .thin) {
+            fatal("-flto=full and -fllvm-split=thin contradict each other: full LTO optimizes the program as one module", .{});
+        },
+        .thin => if (split == .codegen and llvm_parts > 1) {
+            fatal("-flto=thin with -fllvm-parts above 1 gives the linker one thin module per part, which -fllvm-split=codegen contradicts", .{});
+        },
+    };
     if (debug_incremental and !incremental) {
         fatal("--debug-incremental requires -fincremental", .{});
     }
@@ -3838,6 +3852,7 @@ fn buildOutputType(
         .debug_incremental = debug_incremental,
         .sema_config = sema_config,
         .llvm_parts = llvm_parts,
+        .llvm_split = llvm_split,
         .enable_link_snapshots = enable_link_snapshots,
         .install_name = install_name,
         .entitlements = if (entitlements) |p| .initCwd(p) else null,
@@ -4411,6 +4426,7 @@ fn createModule(
             error.LldIncompatibleObjectFormat => fatal("using LLD to link {s} files is unsupported", .{@tagName(target.ofmt)}),
             error.LldIncompatibleWithSelfHostedBackend => fatal("self-hosted backends do not support linking with LLD", .{}),
             error.LtoRequiresLld => fatal("LTO requires using LLD", .{}),
+            error.LtoRequiresLlvmBackend => fatal("LTO requires the LLVM backend, which -fno-llvm or a compiler built without LLVM rules out", .{}),
             error.SanitizeThreadRequiresLibCpp => fatal("thread sanitization is (for now) implemented in C++, so it requires linking libc++", .{}),
             error.LibCRequiresLibUnwind => fatal("libc of the specified target requires linking libunwind", .{}),
             error.LibCppRequiresLibUnwind => fatal("libc++ requires linking libunwind", .{}),
