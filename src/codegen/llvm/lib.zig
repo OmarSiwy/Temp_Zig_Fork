@@ -472,7 +472,8 @@ pub fn emit(
         const paths = try comp.gpa.alloc([*:0]const u8, options.bin_paths.len);
         defer comp.gpa.free(paths);
         for (paths, options.bin_paths) |*dst, src| dst.* = src.ptr;
-        if (target_machine.emitSplit(module, &error_message, &lowered_options, paths.ptr, paths.len)) {
+        const jobs = std.math.lossyCast(c_uint, comp.thread_limit);
+        if (target_machine.emitSplit(module, &error_message, &lowered_options, paths.ptr, paths.len, jobs)) {
             defer bindings.disposeMessage(error_message);
             return diags.fail("LLVM failed to emit {d} parts ir={s} bc={s}: {s}", .{
                 paths.len, opt_llvm_ir_msg, opt_llvm_bc_msg, error_message,

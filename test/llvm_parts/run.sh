@@ -52,6 +52,16 @@ if [ "$hashes" -eq 1 ]; then echo "ok   optimized IR is the same on every run"; 
     fail=1
 fi
 
+# More parts than `-j` allows threads: the split still gives every part its object.
+build -OReleaseFast -fllvm-parts=1 "$dir/main.zig" && "$tmp/exe" 2>"$tmp/expected"
+if build -OReleaseFast -fllvm-parts=8 -j2 "$dir/main.zig" && "$tmp/exe" 2>"$tmp/actual" &&
+    cmp -s "$tmp/expected" "$tmp/actual"; then
+    echo "ok   ReleaseFast, 8 parts with -j2"
+else
+    echo "FAIL ReleaseFast, 8 parts with -j2"
+    fail=1
+fi
+
 # With several parts functions reach each part in the order the threads finish them, also with one
 # analysis thread. Each part is sorted before it is compiled, so that order must not show.
 # $1: label. The rest are options.

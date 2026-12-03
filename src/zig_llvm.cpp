@@ -471,7 +471,8 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
 // did this; `SplitModule` is still there.) Internal symbols referenced across parts are made external with hidden visibility, which is safe because the
 // caller only uses this for executables and shared libraries that Zig links itself.
 ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitSplit(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
-    char **error_message, const ZigLLVMEmitOptions *options, const char *const *bin_filenames, size_t n)
+    char **error_message, const ZigLLVMEmitOptions *options, const char *const *bin_filenames, size_t n,
+    unsigned jobs)
 {
     if (n == 0 || options->asm_filename != nullptr || options->lto) {
         *error_message = strdup("ZigLLVMTargetMachineEmitSplit: needs at least one object, no asm, no LTO");
@@ -514,7 +515,10 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitSplit(LLVMTargetMachineRef targ_machin
     TargetMachine &tm = *reinterpret_cast<TargetMachine*>(targ_machine_ref);
     std::vector<std::string> errors(n);
     {
-        DefaultThreadPool pool(hardware_concurrency(n));
+        // At most `jobs` threads, which is the user's `-j`, however many parts there are. The number
+        // of parts must not follow `-j`: it decides what is in each object.
+        const unsigned threads = std::max<unsigned>(1, std::min<size_t>(n, jobs));
+        DefaultThreadPool pool(hardware_concurrency(threads));
         size_t next_part = 0;
         SplitModule(llvm_module, n, [&](std::unique_ptr<Module> part) {
             const size_t i = next_part++;

@@ -168,6 +168,7 @@ pub const TargetMachine = opaque {
         options: *const EmitOptions,
         bin_filenames: [*]const [*:0]const u8,
         n: usize,
+        jobs: c_uint,
     ) bool;
 
     pub const createTargetDataLayout = LLVMCreateTargetDataLayout;
