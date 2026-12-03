@@ -4112,6 +4112,8 @@ pub fn getAllErrorsAlloc(comp: *Compilation) Allocator.Error!ErrorBundle {
         var sorted_failed_analysis: std.array_hash_map.Auto(InternPool.AnalUnit, *Zcu.ErrorMsg).DataList.Slice = s: {
             const SortOrder = struct {
                 zcu: *Zcu,
+                /// Only used with `order_independent`.
+                refs: ?*const std.array_hash_map.Auto(InternPool.AnalUnit, ?Zcu.ResolvedReference),
                 units: []const InternPool.AnalUnit,
                 errors: []const *Zcu.ErrorMsg,
                 pub fn lessThan(ctx: @This(), lhs_index: usize, rhs_index: usize) bool {
@@ -4119,7 +4121,12 @@ pub fn getAllErrorsAlloc(comp: *Compilation) Allocator.Error!ErrorBundle {
                     // Instances of one generic function can fail with the same message at the same
                     // position. Their order decides which reference trace is shown (issue #5).
                     if (by_msg != .eq or !ctx.zcu.sema.order_independent) return by_msg == .lt;
-                    return Zcu.SemaParallel.orderUnits(ctx.zcu, ctx.units[lhs_index], ctx.units[rhs_index]) == .lt;
+                    return Zcu.SemaParallel.orderReportingUnits(
+                        ctx.zcu,
+                        ctx.refs.?,
+                        ctx.units[lhs_index],
+                        ctx.units[rhs_index],
+                    ) == .lt;
                 }
             };
 
@@ -4131,6 +4138,7 @@ pub fn getAllErrorsAlloc(comp: *Compilation) Allocator.Error!ErrorBundle {
 
             entries.sort(SortOrder{
                 .zcu = zcu,
+                .refs = if (zcu.sema.order_independent) try zcu.resolveReferences() else null,
                 .units = entries.items(.key),
                 .errors = entries.items(.value),
             });
@@ -4241,14 +4249,16 @@ pub fn getAllErrorsAlloc(comp: *Compilation) Allocator.Error!ErrorBundle {
 
         // Okay, there *are* referenced compile logs. Sort them into a consistent order.
 
-        std.mem.sort(Zcu.ErrorMsg, messages.items, zcu, struct {
-            fn lessThan(zcu_inner: *Zcu, lhs: Zcu.ErrorMsg, rhs: Zcu.ErrorMsg) bool {
-                const by_src = Zcu.ErrorMsg.order(&lhs, &rhs, zcu_inner);
+        const SortContext = struct { zcu: *Zcu, refs: @TypeOf(refs) };
+        std.mem.sort(Zcu.ErrorMsg, messages.items, @as(SortContext, .{ .zcu = zcu, .refs = refs }), struct {
+            fn lessThan(ctx: SortContext, lhs: Zcu.ErrorMsg, rhs: Zcu.ErrorMsg) bool {
+                const by_src = Zcu.ErrorMsg.order(&lhs, &rhs, ctx.zcu);
                 // Instances of one generic function log from the same position. With
                 // `order_independent` (issue #5) the map's order means nothing, so compare the units.
-                if (by_src != .eq or !zcu_inner.sema.order_independent) return by_src == .lt;
-                return Zcu.SemaParallel.orderUnits(
-                    zcu_inner,
+                if (by_src != .eq or !ctx.zcu.sema.order_independent) return by_src == .lt;
+                return Zcu.SemaParallel.orderReportingUnits(
+                    ctx.zcu,
+                    ctx.refs,
                     lhs.reference_trace_root.unwrap().?,
                     rhs.reference_trace_root.unwrap().?,
                 ) == .lt;

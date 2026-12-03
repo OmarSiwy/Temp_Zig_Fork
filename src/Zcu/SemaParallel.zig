@@ -947,6 +947,24 @@ pub fn orderUnits(zcu: *Zcu, a: AnalUnit, b: AnalUnit) std.math.Order {
     return orderKeys(ka, kb);
 }
 
+/// Orders two units which report something from the same source position, usually instances of one
+/// generic function: by where each was first referenced, which is the order in which one thread would
+/// normally reach them, then by `orderUnits`. `refs` comes from `Zcu.resolveReferences`.
+pub fn orderReportingUnits(
+    zcu: *Zcu,
+    refs: *const std.array_hash_map.Auto(AnalUnit, ?Zcu.ResolvedReference),
+    a: AnalUnit,
+    b: AnalUnit,
+) std.math.Order {
+    assert(zcu.sema.order_independent);
+    by_ref: {
+        const ref_a = (refs.get(a) orelse break :by_ref) orelse break :by_ref;
+        const ref_b = (refs.get(b) orelse break :by_ref) orelse break :by_ref;
+        if (ref_a.src.order(ref_b.src, zcu).differ()) |o| return o;
+    }
+    return orderUnits(zcu, a, b);
+}
+
 pub const SortKey = struct {
     /// `Compilation.Path.Root` as an integer, or `maxInt` when the unit has no source location.
     root: u32,
