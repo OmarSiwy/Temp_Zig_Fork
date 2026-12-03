@@ -97,4 +97,9 @@ else
     bad "linksection sections are in name order (does not build)"
 fi
 
+# 4. Objects compiled from C reach the linker in the order in which they were finished. With
+# -freproducible they are held until all are there, and loaded by name; these two have one name.
+same_bytes "two C objects with one basename: same bytes on every run" "util 5 12" -fstrip \
+    "$dir/c_main.zig" "$dir/a/util.c" "$dir/b/util.c"
+
 exit $fail
