@@ -309,7 +309,10 @@ pub const Object = struct {
     /// builder would silently number a duplicate, and references would bind to the wrong one.
     fn assertUnusedName(o: *const Object, name: Builder.StrtabString) void {
         if (o.builder.getGlobal(name) == null) return;
-        std.debug.panic("two declarations share the LLVM symbol '{s}'", .{name.slice(&o.builder).?});
+        std.debug.panic(
+            "content hashes of two different things collide in the LLVM symbol '{s}'; build again with another --name-hash-seed=N",
+            .{name.slice(&o.builder).?},
+        );
     }
 
     /// Returns the global for a `Nav`, creating a placeholder the first time. `updateNav`,
