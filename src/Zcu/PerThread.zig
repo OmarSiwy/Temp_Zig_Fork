@@ -1244,7 +1244,10 @@ pub fn ensureMemoizedStateUpToDate(
             .va_list => .VaList,
             .assembly => .assembly,
         };
-        if (zcu.std_lang_decl_values.get(to_check) != .none) return;
+        if (zcu.std_lang_decl_values.get(to_check) != .none) {
+            unit_failed = false;
+            return;
+        }
     }
 
     if (zcu.comp.debugIncremental()) {
