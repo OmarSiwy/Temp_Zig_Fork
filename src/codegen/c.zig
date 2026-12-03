@@ -4139,14 +4139,14 @@ fn airCall(
                 .auto, .always_tail => try renderNavName(w, fn_nav, ip),
                 .never_tail => {
                     try f.need_never_tail_funcs.put(gpa, fn_nav, {});
-                    try w.print("zig_never_tail_{f}__{d}", .{
-                        fmtIdentUnsolo(ip.getNav(fn_nav).name.toSlice(ip)), @backingInt(fn_nav),
+                    try w.print("zig_never_tail_{f}__{f}", .{
+                        fmtIdentUnsolo(ip.getNav(fn_nav).name.toSlice(ip)), idOfNav(zcu, fn_nav),
                     });
                 },
                 .never_inline => {
                     try f.need_never_inline_funcs.put(gpa, fn_nav, {});
-                    try w.print("zig_never_inline_{f}__{d}", .{
-                        fmtIdentUnsolo(ip.getNav(fn_nav).name.toSlice(ip)), @backingInt(fn_nav),
+                    try w.print("zig_never_inline_{f}__{f}", .{
+                        fmtIdentUnsolo(ip.getNav(fn_nav).name.toSlice(ip)), idOfNav(zcu, fn_nav),
                     });
                 },
                 else => unreachable,
