@@ -7278,6 +7278,7 @@ fn analyzeCall(
     }
 
     const need_debug_scope = !block.isComptime() and !block.is_typeof and !block.ownerModule().strip;
+    const air_extra_start = sema.air_extra.items.len;
     const block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
     try sema.air_instructions.append(gpa, .{
         .tag = if (need_debug_scope) .dbg_inline_block else .block,
@@ -7407,6 +7408,12 @@ fn analyzeCall(
                 .branch_count = sema.branch_count - old_branch_count,
                 .branch_quota = sema.quota_request,
             } });
+        }
+        // The result is interned, so nothing refers to the AIR this call appended. Drop it: a memo
+        // hit appends none, and whether this call hits depends on the analysis order (issue #12).
+        if (zcu.sema.order_independent) {
+            sema.air_instructions.shrinkRetainingCapacity(@backingInt(block_inst));
+            sema.air_extra.shrinkRetainingCapacity(air_extra_start);
         }
     }
 
