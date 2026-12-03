@@ -5,8 +5,9 @@
 //! index inside a key is replaced by the identity of what it points to. Equal content gives an
 //! equal identity whatever the analysis order or thread count.
 //!
-//! Used only while `zcu.sema.order_independent` is set. With one thread and the default order the
-//! compiler keeps upstream's counters and never calls into this file.
+//! Used only while `zcu.sema.order_independent` is set, and for the symbols that LLVM parts share
+//! (`Zcu.LlvmParts`). With one thread, the default order and one LLVM part the compiler keeps
+//! upstream's counters and never calls into this file.
 //!
 //! Rules (one row per kind of thing):
 //! - Declared container type: file path, ZIR instruction, identity of each capture.
@@ -27,9 +28,11 @@ const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const SemaParallel = Zcu.SemaParallel;
 
-/// Deep enough for any real type; past it the remaining structure is summarized by a constant,
-/// which stays deterministic.
-const max_depth = 128;
+/// Protects the stack. Past it the remaining structure is summarized by a constant. Such an identity
+/// also depends on which parts of the value were in the cache, so no real value may get here: LLVM
+/// parts use identities as symbol names (issue #9), and the parts must agree on them. A comptime linked
+/// list uses a few levels per node, hence the size.
+const max_depth = 2048;
 
 const Ctx = struct {
     zcu: *Zcu,
