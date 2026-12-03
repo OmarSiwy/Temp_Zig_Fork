@@ -20,13 +20,16 @@
 #pragma GCC diagnostic ignored "-Winit-list-lifetime"
 #endif
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DiagnosticInfo.h>
+#include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
@@ -34,6 +37,7 @@
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/InitializePasses.h>
+#include <llvm/Linker/Linker.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Passes/OptimizationLevel.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -228,7 +232,10 @@ static SanitizerCoverageOptions getSanCovOptions(ZigLLVMCoverageOptions z) {
 ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
     char **error_message, const ZigLLVMEmitOptions *options)
 {
-    TimePassesIsEnabled = options->time_report_out != nullptr;
+    // A global of LLVM. Several modules can be emitted at the same time (issue #9), but then no time
+    // report is wanted, and nothing writes here.
+    const bool time_passes = options->time_report_out != nullptr;
+    if (TimePassesIsEnabled != time_passes) TimePassesIsEnabled = time_passes;
 
     raw_fd_ostream *dest_asm_ptr = nullptr;
     raw_fd_ostream *dest_bin_ptr = nullptr;
@@ -571,6 +578,146 @@ void ZigLLVMEnableBrokenDebugInfoCheck(LLVMContextRef context_ref) {
 bool ZigLLVMGetBrokenDebugInfo(LLVMContextRef context_ref) {
     return ((const ZigDiagnosticHandler*)
         unwrap(context_ref)->getDiagHandlerPtr())->BrokenDebugInfo;
+}
+
+namespace {
+// Collects the first error instead of printing it and exiting the process.
+struct LinkDiagnosticHandler : public ZigDiagnosticHandler {
+    std::string message;
+    bool handleDiagnostics(const DiagnosticInfo &DI) override {
+        ZigDiagnosticHandler::handleDiagnostics(DI);
+        if (DI.getSeverity() != DS_Error) return false;
+        if (message.empty()) {
+            raw_string_ostream os(message);
+            DiagnosticPrinterRawOStream printer(os);
+            DI.print(printer);
+        }
+        return true;
+    }
+};
+} // end anonymous namespace
+
+// Puts functions, aliases and global variables into an order that depends only on the content of the module.
+// The parts were filled by several threads, so their order, and that of the joined module, differs
+// between runs, while the optimizer visits functions and globals in module order.
+static void sortModule(Module &m) {
+    m.getFunctionList().sort([](const Function &a, const Function &b) { return a.getName() < b.getName(); });
+
+    std::vector<GlobalAlias *> aliases;
+    for (GlobalAlias &alias : m.aliases()) aliases.push_back(&alias);
+    llvm::sort(aliases, [](const GlobalAlias *a, const GlobalAlias *b) { return a->getName() < b->getName(); });
+    for (GlobalAlias *alias : aliases) {
+        m.removeAlias(alias);
+        m.insertAlias(alias);
+    }
+
+    std::vector<GlobalVariable *> order;
+    order.reserve(m.global_size());
+    for (GlobalVariable &gv : m.globals()) {
+        if (gv.hasName()) order.push_back(&gv);
+    }
+    llvm::sort(order, [](const GlobalVariable *a, const GlobalVariable *b) { return a->getName() < b->getName(); });
+    const size_t named_len = order.size();
+
+    // Unnamed constants (strings, mostly) follow, in the order in which the sorted globals and
+    // functions mention them.
+    DenseSet<const Constant *> seen;
+    SmallVector<const Constant *, 32> stack;
+    auto visit = [&](const Constant *root) {
+        stack.push_back(root);
+        while (!stack.empty()) { // ends: every constant is expanded at most once
+            const Constant *c = stack.pop_back_val();
+            if (isa<ConstantData>(c) || !seen.insert(c).second) continue;
+            if (const auto *gv = dyn_cast<GlobalVariable>(c)) {
+                if (gv->hasName()) continue; // its initializer is a root
+                order.push_back(const_cast<GlobalVariable *>(gv));
+                if (gv->hasInitializer()) stack.push_back(gv->getInitializer());
+                continue;
+            }
+            if (isa<GlobalValue>(c)) continue;
+            for (const Use &use : llvm::reverse(c->operands())) {
+                if (const auto *operand = dyn_cast<Constant>(use.get())) stack.push_back(operand);
+            }
+        }
+    };
+    for (size_t i = 0; i < named_len; i += 1) {
+        if (order[i]->hasInitializer()) visit(order[i]->getInitializer());
+    }
+    for (const Function &f : m) {
+        for (const Instruction &inst : instructions(f)) {
+            for (const Use &use : inst.operands()) {
+                if (const auto *operand = dyn_cast<Constant>(use.get())) visit(operand);
+            }
+        }
+    }
+
+    // Unnamed constants that nothing mentions stay in front. The optimizer deletes them first.
+    for (GlobalVariable *gv : order) {
+        m.removeGlobalVariable(gv);
+        m.insertGlobalVariable(gv);
+    }
+}
+
+// Joins the modules of `-fllvm-parts` into one (issue #9), which is then what a single module would
+// have been, except for the order of its contents: that is by name, whatever the threads did. The
+// result is created in `context_ref`.
+ZIG_EXTERN_C bool ZigLLVMLinkParts(LLVMContextRef context_ref, const char *const *bitcode, const size_t *bitcode_len,
+    size_t n, LLVMModuleRef *module_out, char **error_message)
+{
+    // Linking happens in a context of its own, and its result moves to the caller's as bitcode. Reading
+    // it back gives every use list the order of the sorted module, and leaves garbage behind.
+    SmallVector<char, 0> joined;
+    {
+        LLVMContext context;
+        auto owned_handler = std::make_unique<LinkDiagnosticHandler>();
+        LinkDiagnosticHandler &handler = *owned_handler;
+        context.setDiagnosticHandler(std::move(owned_handler));
+
+        std::unique_ptr<Module> dest;
+        std::optional<Linker> linker;
+        for (size_t i = 0; i < n; i += 1) {
+            auto parsed = parseBitcodeFile(MemoryBufferRef(StringRef(bitcode[i], bitcode_len[i]), "zigpart"), context);
+            if (!parsed) {
+                *error_message = strdup(toString(parsed.takeError()).c_str());
+                return true;
+            }
+            if (handler.BrokenDebugInfo) {
+                *error_message = strdup("broken debug info");
+                return true;
+            }
+            if (i == 0) {
+                dest = std::move(*parsed);
+                linker.emplace(*dest);
+            } else if (linker->linkInModule(std::move(*parsed))) {
+                *error_message = strdup(handler.message.empty() ? "unknown error" : handler.message.c_str());
+                return true;
+            }
+        }
+        if (!dest) {
+            *error_message = strdup("no modules");
+            return true;
+        }
+
+        // Functions and variables got external linkage only so that the parts could refer to each other
+        // (`Object.setUnexportedLinkage`). Zig's exports are always aliases, and stay as they are.
+        for (GlobalObject &go : dest->global_objects()) {
+            if (!go.isDeclaration() && go.hasExternalLinkage() && go.hasHiddenVisibility()) {
+                go.setLinkage(GlobalValue::InternalLinkage);
+            }
+        }
+        sortModule(*dest);
+
+        raw_svector_ostream joined_stream(joined);
+        WriteBitcodeToFile(*dest, joined_stream);
+    }
+
+    auto parsed = parseBitcodeFile(MemoryBufferRef(StringRef(joined.data(), joined.size()), "zigparts"), *unwrap(context_ref));
+    if (!parsed) {
+        *error_message = strdup(toString(parsed.takeError()).c_str());
+        return true;
+    }
+    *module_out = wrap(parsed->release());
+    return false;
 }
 
 void ZigLLVMParseCommandLineOptions(size_t argc, const char *const *argv) {

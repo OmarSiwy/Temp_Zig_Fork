@@ -11,7 +11,8 @@ nothing and analyzes on one thread:
 
 - `-j` gives at least 3 threads (one stays with the linker).
 - On a later incremental update, at least `--debug-parallel-update-min` units are outdated.
-- The backend is not LLVM. Analysis threads with LLVM need one IR builder per part (P8 step 1, not done yet); `-fllvm-parts` already parallelizes LLVM code generation.
+- With the LLVM backend, `-fllvm-parts` is above 1 and allowed (see "Other flags"). Each part has its
+  own IR builder, so threads do not queue for one.
 - The backend generates code on its own thread, or there is no output file
   (`-fno-emit-bin`).
 
@@ -51,7 +52,7 @@ orders and 6 runs with 4 threads.
 |---|---|
 | `-freproducible`, `-fno-reproducible` | Sort output at flush so every run writes the same bytes. Default: on with `--sema-threads` above 1, not incremental, and an output format that supports it (`-ofmt=c` so far). |
 | `--name-hash-seed=N` | Changes the hashes in made-up names (difference 5). Only needed if the compiler reports that two different things got the same name. In later incremental updates it appends `_g<update>` to the new name instead of reporting. |
-| `-fllvm-parts=N` | LLVM: optimize the whole module once, then generate machine code in N parts in parallel. Executables and dynamic libraries only; not with LTO, `-femit-asm`, ReleaseSmall or module-level assembly. Default 1. |
+| `-fllvm-parts=N` | LLVM: build N modules in parallel (at most 16). Debug compiles each to its own object file. ReleaseFast and ReleaseSafe join them, optimize the whole program as one module, then generate machine code in N parts in parallel. Executables and dynamic libraries only; not with LTO, `-femit-asm`, ReleaseSmall, `-fincremental`, fuzzing, `-fopt-bisect-limit` or a GPU target. A program with module-level assembly is joined and compiled as one module. Default 1. |
 | `-fllvm-split=codegen` | Where `-fllvm-parts` splits (the only mode implemented; `thin` is planned). |
 
 Environment variables for test harnesses: `ZIG_SEMA_THREADS=N` sets the default of `--sema-threads`,

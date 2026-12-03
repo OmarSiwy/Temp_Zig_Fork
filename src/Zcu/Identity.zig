@@ -5,8 +5,9 @@
 //! index inside a key is replaced by the identity of what it points to. Equal content gives an
 //! equal identity whatever the analysis order or thread count.
 //!
-//! Used only while `zcu.sema.order_independent` is set. With one thread and the default order the
-//! compiler keeps upstream's counters and never calls into this file.
+//! Used only while `zcu.sema.order_independent` is set, and for the symbols that LLVM parts share
+//! (`Zcu.LlvmParts`). With one thread, the default order and one LLVM part the compiler keeps
+//! upstream's counters and never calls into this file.
 //!
 //! Rules (one row per kind of thing):
 //! - Declared container type: file path, ZIR instruction, identity of each capture.

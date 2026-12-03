@@ -259,7 +259,7 @@ emit_bin: ?[]const u8,
 /// Does not change for the lifetime of this `Compilation`.
 /// Cwd-relative if `cache_use == .none`. Otherwise, relative to our subdirectory in the cache.
 emit_asm: ?[]const u8,
-/// Requested number of LLVM code generation parts (`-fllvm-parts`, issue #9). See `llvmPartCount`.
+/// Requested number of LLVM parts (`-fllvm-parts`, issue #9). See `llvmPartCount`.
 llvm_parts: u32,
 /// Non-`null` iff we are emitting an implib.
 /// Does not change for the lifetime of this `Compilation`.
@@ -1962,6 +1962,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
         cache.hash.add(options.config.san_cov_trace_pc_guard);
         cache.hash.add(options.debug_compiler_runtime_libs != null);
         if (options.debug_compiler_runtime_libs) |mode| cache.hash.add(mode);
+        // Upstream has no such option, so leave the hash alone unless it is used.
+        if (options.llvm_parts > 1) cache.hash.add(options.llvm_parts);
         // The actual emit paths don't matter. They're only user-specified if we aren't using the
         // cache! However, it does matter whether the files are emitted at all.
         cache.hash.add(options.emit_bin != .no);
@@ -2023,7 +2025,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             zcu.* = .{
                 .gpa = gpa,
                 .comp = comp,
-                .llvm_object = null,
+                .llvm_parts = &.{},
                 .llvm_object_basename = null,
 
                 .root_mod = options.root_mod,
@@ -2643,19 +2645,27 @@ pub fn clearMiscFailures(comp: *Compilation) void {
     comp.misc_failures = .{};
 }
 
-/// How many LLVM code generation parts this build uses (issue #9). Splitting happens after
-/// whole-module optimization, so no optimization is lost; it is still limited to the cases
-/// where it is always safe:
-/// - executables and shared libraries, which Zig links itself, so the symbols that cross parts
-///   (made external and hidden by the split) never leave the output;
+/// How many LLVM modules this build fills in parallel (issue #9; `Zcu.LlvmParts`). Analysis needs the
+/// answer before it starts, so this depends on the configuration only. More than one part is used
+/// only where that is always safe:
+/// - executables and shared libraries, which Zig links itself, so the hidden symbols that the parts
+///   share never leave the output;
 /// - no LTO (the output is bitcode), no `-femit-asm` (one assembly file);
 /// - not ReleaseSmall, whose size passes work best on one module;
-/// - no module-level assembly, which can define state later blocks depend on;
-/// - no coverage instrumentation, whose tables are kept alive by `llvm.used`. `SplitModule` leaves
-///   that list in one part, so the linker could drop the tables of the others.
-pub fn llvmPartCount(comp: *const Compilation, zcu: *const Zcu) u32 {
+/// - not incremental: a part cannot tell which of its declarations other parts stopped using;
+/// - no fuzz instrumentation: it needs two sections of one object to be in the same order;
+/// - no `-fopt-bisect-limit`, which counts passes in one global counter;
+/// - not the GPU targets, where exports rename their target instead of adding an alias.
+///
+/// Module-level assembly is only known after analysis. See `joinLlvmParts` and `zcuObjectPaths`.
+pub fn llvmPartCount(comp: *const Compilation) u32 {
     if (comp.llvm_parts <= 1) return 1;
+    if (!build_options.have_llvm) return 1;
+    if (!comp.config.use_llvm or !comp.config.use_lib_llvm) return 1;
     if (comp.config.lto != .none) return 1;
+    if (comp.config.incremental) return 1;
+    if (comp.config.any_fuzz or comp.config.san_cov_trace_pc_guard) return 1;
+    if (comp.llvm_opt_bisect_limit >= 0) return 1;
     if (comp.root_mod.optimize_mode == .small) return 1;
     switch (comp.config.output_mode) {
         .Exe => {},
@@ -2663,19 +2673,45 @@ pub fn llvmPartCount(comp: *const Compilation, zcu: *const Zcu) u32 {
         .Obj => return 1,
     }
     if (comp.emit_asm != null) return 1;
-    if (zcu.global_assembly.count() != 0) return 1;
-    if (comp.config.any_fuzz or comp.config.san_cov_trace_pc_guard) return 1;
+    switch (comp.getTarget().ofmt) {
+        .elf, .macho, .coff, .wasm => {},
+        else => return 1,
+    }
+    switch (comp.getTarget().cpu.arch) {
+        .amdgcn, .nvptx, .nvptx64 => return 1,
+        else => {},
+    }
     return @min(comp.llvm_parts, max_llvm_parts);
 }
 
+/// Whether the LLVM parts are joined into one module before LLVM optimizes it. If not, each is
+/// compiled to its own object file.
+///
+/// In Debug, LLVM optimizes nothing across functions, so the machine code of a function does not
+/// depend on what else is in its module. In the other modes it does, so the optimizer always gets the
+/// whole program. The other conditions are outputs that describe one module, builds without an object
+/// file, and module-level assembly, which can define macros, aliases and section state that other
+/// symbols depend on.
+fn joinLlvmParts(comp: *const Compilation, zcu: *const Zcu) bool {
+    return zcu.llvm_object_basename == null or
+        comp.root_mod.optimize_mode != .debug or
+        zcu.global_assembly.count() != 0 or
+        comp.emit_llvm_ir != null or
+        comp.emit_llvm_bc != null or
+        comp.time_report != null or
+        debugLogScopeEnabled("opt-llvm-ir");
+}
+
 /// The object files LLVM writes for the ZCU, which every linker that consumes LLVM output takes as
-/// inputs. One path, unless `llvmPartCount` says the code generation is split. Empty if there is no
-/// ZCU, or if LLVM emits no object for it.
+/// inputs. One path, unless `llvmPartCount` allows more and there is no module-level assembly (see
+/// `joinLlvmParts`). Empty if there is no ZCU, or if LLVM emits no object for it.
+/// Must not be called before analysis is done.
 pub fn zcuObjectPaths(comp: *const Compilation, arena: Allocator) Allocator.Error![]const Cache.Path {
     const zcu = comp.zcu orelse return &.{};
     const basename = zcu.llvm_object_basename orelse return &.{};
     const base = try comp.resolveEmitPathFlush(arena, .temp, basename);
-    const paths = try arena.alloc(Cache.Path, comp.llvmPartCount(zcu));
+    const object_count = if (zcu.global_assembly.count() != 0) 1 else comp.llvmPartCount();
+    const paths = try arena.alloc(Cache.Path, object_count);
     assert(paths.len >= 1);
     if (paths.len == 1) {
         paths[0] = base;
@@ -2858,12 +2894,7 @@ fn cleanupAfterUpdate(comp: *Compilation, tmp_dir_rand_int: u64) void {
         },
     }
     if (!comp.config.incremental) {
-        if (comp.zcu) |zcu| {
-            if (zcu.llvm_object) |llvm_object| {
-                llvm_object.deinit();
-                zcu.llvm_object = null;
-            }
-        }
+        if (comp.zcu) |zcu| Zcu.LlvmParts.deinit(zcu);
     }
 }
 
@@ -3042,7 +3073,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
         // mirrors logic in `Compilation.flush`:
         // Always: linker flush
         var initial_estimated_total: usize = 1;
-        const llvm = if (comp.zcu) |zcu| zcu.llvm_object != null else false;
+        const llvm = if (comp.zcu) |zcu| zcu.llvm_parts.len != 0 else false;
         // For llvm: "LLVM Emit Object" and "Parse Object" with the zcu object
         if (llvm) {
             initial_estimated_total += 2;
@@ -3286,7 +3317,8 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
     const tid: Zcu.PerThread.Id = .acquire(io);
     defer tid.release(io);
     if (comp.zcu) |zcu| {
-        if (zcu.llvm_object) |llvm_object| {
+        if (zcu.llvm_parts.len != 0) {
+            dev.check(.llvm_backend);
             const want_libllvm_emit: bool =
                 zcu.llvm_object_basename != null or
                 comp.emit_asm != null or
@@ -3294,11 +3326,38 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 comp.emit_llvm_bc != null or
                 debugLogScopeEnabled("opt-llvm-ir");
 
-            // `var` so that we can set it to `&.{}` later if we free the bitcode early.
-            var llvm_bitcode: []const u32 = bitcode: {
+            const llvm_triple: [:0]u8 = triple: {
+                const builder = &zcu.llvm_parts[0].object.?.builder;
+                const slice = builder.target_triple.slice(builder).?;
+                break :triple try gpa.dupeSentinel(u8, slice, 0);
+            };
+            defer gpa.free(llvm_triple);
+
+            // With `-fllvm-parts` (issue #9): one object per part.
+            const zcu_obj_paths = try comp.zcuObjectPaths(arena);
+            const zcu_obj_path_strs = try arena.alloc([:0]const u8, zcu_obj_paths.len);
+            for (zcu_obj_path_strs, zcu_obj_paths) |*dst, path| dst.* = try path.toStringZ(arena);
+
+            // One bitcode module per part. We set each to `&.{}` as soon as we no longer need it.
+            const llvm_bitcodes = try arena.alloc([]const u32, zcu.llvm_parts.len);
+            @memset(llvm_bitcodes, &.{});
+            defer for (llvm_bitcodes) |bitcode| gpa.free(bitcode);
+
+            const join_parts = zcu.llvm_parts.len == 1 or comp.joinLlvmParts(zcu);
+            if (zcu.llvm_parts.len > 1) {
+                comp.flushLlvmParts(
+                    tid,
+                    llvm_bitcodes,
+                    llvm_triple,
+                    if (join_parts) null else zcu_obj_path_strs,
+                ) catch |err| switch (err) {
+                    error.AlreadyReported => return,
+                    else => |e| return e,
+                };
+            } else {
                 const active = zcu.activate(tid);
                 defer active.deactivate();
-                break :bitcode llvm_object.flush(active.pt, .{
+                llvm_bitcodes[0] = zcu.llvm_parts[0].object.?.flush(active.pt, .{
                     .ir_out_path = if (comp.getTarget().ofmt == .llvmir) comp.bin_file.?.emit else null,
                     .bc_out_path = if (comp.getTarget().ofmt == .llvmbc) comp.bin_file.?.emit else null,
                     .want_bitcode = want_libllvm_emit,
@@ -3306,23 +3365,13 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                     error.AlreadyReported => return,
                     else => |e| return e,
                 };
-            };
-            defer gpa.free(llvm_bitcode);
-
-            const llvm_triple: [:0]u8 = triple: {
-                const slice = llvm_object.builder.target_triple.slice(&llvm_object.builder).?;
-                break :triple try gpa.dupeSentinel(u8, slice, 0);
-            };
-            defer gpa.free(llvm_triple);
+            }
 
             // At this point we've emitted the IR/bitcode, so unless we're using incremental (where
-            // we need to preserve state for future updates), we are allowed to free `llvm_object`.
+            // we need to preserve state for future updates), we are allowed to free `llvm_parts`.
             // We want to do this if possible because it can sometimes significantly reduce peak RSS
             // during LLVM emit.
-            if (!comp.config.incremental) {
-                llvm_object.deinit();
-                zcu.llvm_object = null;
-            }
+            if (!comp.config.incremental) Zcu.LlvmParts.deinit(zcu);
 
             if (!want_libllvm_emit) return;
 
@@ -3331,58 +3380,58 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 return;
             }
 
-            const sub_prog_node = comp.link_prog_node.start("LLVM Emit Object", 0);
-            defer sub_prog_node.end();
+            if (join_parts) {
+                const sub_prog_node = comp.link_prog_node.start("LLVM Emit Object", 0);
+                defer sub_prog_node.end();
 
-            var timer = comp.startTimer();
-            defer if (timer.finish(io)) |ns| {
-                comp.mutex.lockUncancelable(io);
-                defer comp.mutex.unlock(io);
-                comp.time_report.?.stats.real_ns_llvm_emit = ns;
-            };
+                var timer = comp.startTimer();
+                defer if (timer.finish(io)) |ns| {
+                    comp.mutex.lockUncancelable(io);
+                    defer comp.mutex.unlock(io);
+                    comp.time_report.?.stats.real_ns_llvm_emit = ns;
+                };
 
-            const llvm_context, const llvm_module = libllvm.loadGeneratedBitcode(
-                comp,
-                llvm_bitcode,
-            ) catch |err| switch (err) {
-                error.AlreadyReported => return,
-                else => |e| return e,
-            };
-            defer llvm_context.dispose();
+                const llvm_context, const llvm_module = (if (llvm_bitcodes.len == 1)
+                    libllvm.loadGeneratedBitcode(comp, llvm_bitcodes[0])
+                else
+                    libllvm.loadGeneratedParts(comp, llvm_bitcodes)) catch |err| switch (err) {
+                    error.AlreadyReported => return,
+                    else => |e| return e,
+                };
+                defer llvm_context.dispose();
 
-            // At this point we're done with the raw bitcode, so free it now. Like before, we are
-            // doing this to minimize peak RSS during LLVM emit.
-            gpa.free(llvm_bitcode);
-            llvm_bitcode = &.{};
+                // At this point we're done with the raw bitcode, so free it now. Like before, we are
+                // doing this to minimize peak RSS during LLVM emit.
+                for (llvm_bitcodes) |*bitcode| {
+                    gpa.free(bitcode.*);
+                    bitcode.* = &.{};
+                }
 
-            // With `-fllvm-parts` (issue #9): one object per part, generated in parallel after
-            // whole-module optimization.
-            const zcu_obj_paths = try comp.zcuObjectPaths(arena);
-            const zcu_obj_path_strs = try arena.alloc([:0]const u8, zcu_obj_paths.len);
-            for (zcu_obj_path_strs, zcu_obj_paths) |*dst, path| dst.* = try path.toStringZ(arena);
-
-            libllvm.emit(comp, llvm_context, llvm_module, .{
-                .llvm_triple = llvm_triple,
-                .bin_paths = zcu_obj_path_strs,
-                .asm_path = p: {
-                    const raw = comp.emit_asm orelse break :p null;
-                    const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
-                    break :p try p.toStringZ(arena);
-                },
-                .opt_ir_path = p: {
-                    const raw = comp.emit_llvm_ir orelse break :p null;
-                    const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
-                    break :p try p.toStringZ(arena);
-                },
-                .opt_bc_path = p: {
-                    const raw = comp.emit_llvm_bc orelse break :p null;
-                    const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
-                    break :p try p.toStringZ(arena);
-                },
-            }) catch |err| switch (err) {
-                error.AlreadyReported => return,
-                else => |e| return e,
-            };
+                // More than one path: the objects are generated in parallel after whole-module
+                // optimization.
+                libllvm.emit(comp, llvm_context, llvm_module, .{
+                    .llvm_triple = llvm_triple,
+                    .bin_paths = zcu_obj_path_strs,
+                    .asm_path = p: {
+                        const raw = comp.emit_asm orelse break :p null;
+                        const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
+                        break :p try p.toStringZ(arena);
+                    },
+                    .opt_ir_path = p: {
+                        const raw = comp.emit_llvm_ir orelse break :p null;
+                        const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
+                        break :p try p.toStringZ(arena);
+                    },
+                    .opt_bc_path = p: {
+                        const raw = comp.emit_llvm_bc orelse break :p null;
+                        const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
+                        break :p try p.toStringZ(arena);
+                    },
+                }) catch |err| switch (err) {
+                    error.AlreadyReported => return,
+                    else => |e| return e,
+                };
+            }
 
             if (zcu_obj_paths.len > 0) {
                 // Tell the linker backend about the ZCU object(s) emitted by LLVM.
@@ -3411,6 +3460,117 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             error.AlreadyReported => return,
         };
     }
+}
+
+/// Serializes each LLVM part on its own task. If `obj_paths` is null, stores the bitcode in `bitcodes`,
+/// to be joined by the caller. Otherwise, LLVM also compiles each part to its own object on that task,
+/// and `bitcodes` is left alone. Frees the LLVM objects.
+fn flushLlvmParts(
+    comp: *Compilation,
+    tid: Zcu.PerThread.Id,
+    bitcodes: [][]const u32,
+    llvm_triple: [:0]const u8,
+    obj_paths: ?[]const [:0]const u8,
+) link.Error!void {
+    const io = comp.io;
+    const gpa = comp.gpa;
+    const zcu = comp.zcu.?;
+    assert(zcu.llvm_parts.len > 1);
+    assert(bitcodes.len == zcu.llvm_parts.len);
+    if (obj_paths) |paths| assert(paths.len == zcu.llvm_parts.len);
+
+    {
+        const active = zcu.activate(tid);
+        defer active.deactivate();
+        try Zcu.LlvmParts.finish(active.pt);
+    }
+
+    const prog_node = comp.link_prog_node.start("LLVM Emit Parts", zcu.llvm_parts.len);
+    defer prog_node.end();
+
+    const results = try gpa.alloc(link.Error![]const u32, zcu.llvm_parts.len);
+    defer gpa.free(results);
+    @memset(results, &.{});
+
+    {
+        // `llvmPartCount` is 1 without libllvm.
+        const parallel = if (build_options.have_llvm) libllvm.bindings.isMultithreaded().toBool() else unreachable;
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        for (zcu.llvm_parts, results, 0..) |*part, *result, i| {
+            const args = .{ comp, part, llvm_triple, if (obj_paths) |paths| paths[i] else null, prog_node, result };
+            if (parallel) group.async(io, workerFlushLlvmPart, args) else @call(.auto, workerFlushLlvmPart, args);
+        }
+        try group.await(io);
+    }
+
+    var first_err: ?link.Error = null;
+    for (bitcodes, results) |*bitcode, result| {
+        if (result) |slice| {
+            bitcode.* = slice;
+        } else |err| {
+            if (first_err == null) first_err = err;
+        }
+    }
+    if (first_err) |err| return err;
+}
+
+fn workerFlushLlvmPart(
+    comp: *Compilation,
+    part: *Zcu.LlvmParts.Part,
+    llvm_triple: [:0]const u8,
+    obj_path: ?[:0]const u8,
+    prog_node: std.Progress.Node,
+    result: *link.Error![]const u32,
+) void {
+    const io = comp.io;
+    const tid: Zcu.PerThread.Id = .acquire(io);
+    defer tid.release(io);
+    result.* = comp.flushLlvmPart(tid, part, llvm_triple, obj_path);
+    prog_node.completeOne();
+}
+
+/// Returns the part's bitcode, owned by the caller, or `&.{}` if it was compiled to `obj_path`.
+fn flushLlvmPart(
+    comp: *Compilation,
+    tid: Zcu.PerThread.Id,
+    part: *Zcu.LlvmParts.Part,
+    llvm_triple: [:0]const u8,
+    obj_path: ?[:0]const u8,
+) link.Error![]const u32 {
+    if (!build_options.have_llvm) unreachable;
+    const gpa = comp.gpa;
+
+    const object = part.object.?;
+    var bitcode: []const u32 = bitcode: {
+        const active = comp.zcu.?.activate(tid);
+        defer active.deactivate();
+        break :bitcode try object.flush(active.pt, .{
+            .ir_out_path = null,
+            .bc_out_path = null,
+            .want_bitcode = true,
+        });
+    };
+    // As in `flush`, free everything as early as possible, to reduce peak RSS during LLVM emit.
+    object.deinit();
+    part.object = null;
+
+    const path = obj_path orelse return bitcode;
+    defer gpa.free(bitcode);
+
+    const llvm_context, const llvm_module = try libllvm.loadGeneratedBitcode(comp, bitcode);
+    defer llvm_context.dispose();
+    gpa.free(bitcode);
+    bitcode = &.{};
+
+    try libllvm.emit(comp, llvm_context, llvm_module, .{
+        .llvm_triple = llvm_triple,
+        .bin_paths = &.{path},
+        .asm_path = null,
+        .opt_ir_path = null,
+        .opt_bc_path = null,
+    });
+    return &.{};
 }
 
 /// This function is called by the frontend before flush(). It communicates that

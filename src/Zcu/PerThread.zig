@@ -447,8 +447,8 @@ fn semaWorkerCount(pt: Zcu.PerThread) u32 {
     // waking them; the first update (generation 0) always qualifies.
     if (comp.config.incremental and zcu.generation > 0 and
         zcu.outdated.count() < zcu.sema.config.parallel_update_min) return 1;
-    // Link tasks must run on the linker's own thread, not on the analysis threads.
-    if (zcu.llvm_object != null) return 1;
+    // Link tasks must run on the linker's own thread, not on the analysis threads. LLVM allows that
+    // only with `-fllvm-parts` above 1.
     if (!zcu.backendSupportsFeature(.separate_thread)) return 1;
     // (With `-fno-emit-bin` there is no linker, and link tasks do nothing.)
     if (comp.link_queue.future == null and comp.bin_file != null) return 1;
@@ -2521,7 +2521,7 @@ fn analyzeFuncBody(
 
     const comp = zcu.comp;
 
-    if (!Zcu.SemaParallel.isDeferring(pt) and (comp.bin_file != null or zcu.llvm_object != null or log_air: {
+    if (!Zcu.SemaParallel.isDeferring(pt) and (comp.bin_file != null or zcu.llvm_parts.len != 0 or log_air: {
         break :log_air debugLogScopeEnabled("illegal-air") or debugLogScopeEnabled("legal-air") or debugLogScopeEnabled("air");
     })) {
         zcu.codegen_prog_node.increaseEstimatedTotalItems(1);
@@ -3913,8 +3913,8 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     // implementations would have to handle that case. This early return avoids that.
     if (zcu.comp.anyErrors()) return;
 
-    if (zcu.llvm_object) |llvm_object| {
-        llvm_object.updateExports(alive_exports.items) catch |err| switch (err) {
+    if (zcu.llvm_parts.len != 0) {
+        Zcu.LlvmParts.updateExports(pt, alive_exports.items) catch |err| switch (err) {
             else => |e| return e,
             error.AlreadyReported => {},
         };
@@ -4805,9 +4805,10 @@ fn runCodegenInner(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) e
     // The LLVM backend is special, because we only need to do codegen. There is no equivalent to the
     // "emit" step because LLVM does not support incremental linking. Our linker (LLD or self-hosted)
     // will just see the ZCU object file which LLVM ultimately emits.
-    if (zcu.llvm_object) |llvm_object| {
-        assert(zcu.pending_codegen_jobs.load(.monotonic) == 2); // only one codegen at a time (but the value is 2 because 1 is the base)
-        try llvm_object.updateFunc(pt, func_index, air, &liveness);
+    if (zcu.llvm_parts.len != 0) {
+        // With one part, only one codegen at a time (but the value is 2 because 1 is the base).
+        assert(zcu.llvm_parts.len > 1 or zcu.pending_codegen_jobs.load(.monotonic) == 2);
+        try Zcu.LlvmParts.updateFunc(pt, func_index, air, &liveness);
         return error.BackendDoesNotProduceMir;
     }
 
