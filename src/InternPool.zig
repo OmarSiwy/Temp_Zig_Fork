@@ -7193,6 +7193,24 @@ fn getOrPutKey(
 ) Allocator.Error!GetOrPutKey {
     return ip.getOrPutKeyEnsuringAdditionalCapacity(gpa, io, tid, key, 0);
 }
+/// `getOrPutKey` for a container type, which another analysis thread may still be building
+/// (issue #6). Gives `.existing` only for a finished type. If the builder gave up, the key is looked
+/// up again, and the caller may become the builder.
+fn getOrPutContainerKey(
+    ip: *InternPool,
+    gpa: Allocator,
+    io: Io,
+    tid: Zcu.PerThread.Id,
+    key: Key,
+) Allocator.Error!GetOrPutKey {
+    while (true) { // ends: the type is finished, or this thread is the one to build it
+        var gop = try ip.getOrPutKey(gpa, io, tid, key);
+        if (gop != .existing) return gop;
+        const existing = gop.existing;
+        gop.deinit();
+        if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
+    }
+}
 fn getOrPutKeyEnsuringAdditionalCapacity(
     ip: *InternPool,
     gpa: Allocator,
@@ -8091,21 +8109,12 @@ pub fn getDeclaredStructType(
         bitpack_backing_mode: BackingTypeMode,
     },
 ) Allocator.Error!WipContainerType.Result {
-    var gop = while (true) {
-        var g = try ip.getOrPutKey(gpa, io, tid, .{ .struct_type = .{ .declared = .{
-            .zir_index = ini.zir_index,
-            .captures = .{ .external = ini.captures },
-        } } });
-        if (g == .existing) {
-            const existing = g.existing;
-            g.deinit();
-            // Another analysis thread may still be building this type (issue #6).
-            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
-            continue; // its builder gave up; look it up again
-        }
-        break g;
-    };
+    var gop = try ip.getOrPutContainerKey(gpa, io, tid, .{ .struct_type = .{ .declared = .{
+        .zir_index = ini.zir_index,
+        .captures = .{ .external = ini.captures },
+    } } });
     defer gop.deinit();
+    if (gop == .existing) return .{ .existing = gop.existing };
     wip_depth += 1;
     errdefer wip_depth -= 1;
 
@@ -8250,21 +8259,12 @@ pub fn getReifiedStructType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Pe
     /// Explicitly specified backing int type. `.none` if not bit-packed or if backing type is inferred.
     bitpack_backing_int_type: Index,
 }) Allocator.Error!WipContainerType.Result {
-    var gop = while (true) {
-        var g = try ip.getOrPutKey(gpa, io, tid, .{ .struct_type = .{ .reified = .{
-            .zir_index = ini.zir_index,
-            .type_hash = ini.type_hash,
-        } } });
-        if (g == .existing) {
-            const existing = g.existing;
-            g.deinit();
-            // Another analysis thread may still be building this type (issue #6).
-            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
-            continue; // its builder gave up; look it up again
-        }
-        break g;
-    };
+    var gop = try ip.getOrPutContainerKey(gpa, io, tid, .{ .struct_type = .{ .reified = .{
+        .zir_index = ini.zir_index,
+        .type_hash = ini.type_hash,
+    } } });
     defer gop.deinit();
+    if (gop == .existing) return .{ .existing = gop.existing };
     wip_depth += 1;
     errdefer wip_depth -= 1;
 
@@ -8441,21 +8441,12 @@ pub fn getDeclaredUnionType(
         bitpack_backing_mode: BackingTypeMode,
     },
 ) Allocator.Error!WipContainerType.Result {
-    var gop = while (true) {
-        var g = try ip.getOrPutKey(gpa, io, tid, .{ .union_type = .{ .declared = .{
-            .zir_index = ini.zir_index,
-            .captures = .{ .external = ini.captures },
-        } } });
-        if (g == .existing) {
-            const existing = g.existing;
-            g.deinit();
-            // Another analysis thread may still be building this type (issue #6).
-            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
-            continue; // its builder gave up; look it up again
-        }
-        break g;
-    };
+    var gop = try ip.getOrPutContainerKey(gpa, io, tid, .{ .union_type = .{ .declared = .{
+        .zir_index = ini.zir_index,
+        .captures = .{ .external = ini.captures },
+    } } });
     defer gop.deinit();
+    if (gop == .existing) return .{ .existing = gop.existing };
     wip_depth += 1;
     errdefer wip_depth -= 1;
 
@@ -8578,21 +8569,12 @@ pub fn getReifiedUnionType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Per
     /// Explicitly specified backing int type. `.none` if not bit-packed or if backing type is inferred.
     bitpack_backing_int_type: Index,
 }) Allocator.Error!WipContainerType.Result {
-    var gop = while (true) {
-        var g = try ip.getOrPutKey(gpa, io, tid, .{ .union_type = .{ .reified = .{
-            .zir_index = ini.zir_index,
-            .type_hash = ini.type_hash,
-        } } });
-        if (g == .existing) {
-            const existing = g.existing;
-            g.deinit();
-            // Another analysis thread may still be building this type (issue #6).
-            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
-            continue; // its builder gave up; look it up again
-        }
-        break g;
-    };
+    var gop = try ip.getOrPutContainerKey(gpa, io, tid, .{ .union_type = .{ .reified = .{
+        .zir_index = ini.zir_index,
+        .type_hash = ini.type_hash,
+    } } });
     defer gop.deinit();
+    if (gop == .existing) return .{ .existing = gop.existing };
     wip_depth += 1;
     errdefer wip_depth -= 1;
 
@@ -8736,21 +8718,12 @@ pub fn getDeclaredEnumType(
         int_tag_mode: BackingTypeMode,
     },
 ) Allocator.Error!WipContainerType.Result {
-    var gop = while (true) {
-        var g = try ip.getOrPutKey(gpa, io, tid, .{ .enum_type = .{ .declared = .{
-            .zir_index = ini.zir_index,
-            .captures = .{ .external = ini.captures },
-        } } });
-        if (g == .existing) {
-            const existing = g.existing;
-            g.deinit();
-            // Another analysis thread may still be building this type (issue #6).
-            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
-            continue; // its builder gave up; look it up again
-        }
-        break g;
-    };
+    var gop = try ip.getOrPutContainerKey(gpa, io, tid, .{ .enum_type = .{ .declared = .{
+        .zir_index = ini.zir_index,
+        .captures = .{ .external = ini.captures },
+    } } });
     defer gop.deinit();
+    if (gop == .existing) return .{ .existing = gop.existing };
     wip_depth += 1;
     errdefer wip_depth -= 1;
 
@@ -8824,21 +8797,12 @@ pub fn getReifiedEnumType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerT
     /// Explicitly specified int tag type, or `.none` if the int tag type is inferred.
     int_tag_type: Index,
 }) Allocator.Error!WipContainerType.Result {
-    var gop = while (true) {
-        var g = try ip.getOrPutKey(gpa, io, tid, .{ .enum_type = .{ .reified = .{
-            .zir_index = ini.zir_index,
-            .type_hash = ini.type_hash,
-        } } });
-        if (g == .existing) {
-            const existing = g.existing;
-            g.deinit();
-            // Another analysis thread may still be building this type (issue #6).
-            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
-            continue; // its builder gave up; look it up again
-        }
-        break g;
-    };
+    var gop = try ip.getOrPutContainerKey(gpa, io, tid, .{ .enum_type = .{ .reified = .{
+        .zir_index = ini.zir_index,
+        .type_hash = ini.type_hash,
+    } } });
     defer gop.deinit();
+    if (gop == .existing) return .{ .existing = gop.existing };
     wip_depth += 1;
     errdefer wip_depth -= 1;
 
@@ -8942,18 +8906,9 @@ pub fn getGeneratedEnumTagType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu
     int_tag_mode: BackingTypeMode,
     fields_len: u32,
 }) Allocator.Error!WipContainerType.Result {
-    var gop = while (true) {
-        var g = try ip.getOrPutKey(gpa, io, tid, .{ .enum_type = .{ .generated_union_tag = ini.union_type } });
-        if (g == .existing) {
-            const existing = g.existing;
-            g.deinit();
-            // Another analysis thread may still be building this type (issue #6).
-            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
-            continue; // its builder gave up; look it up again
-        }
-        break g;
-    };
+    var gop = try ip.getOrPutContainerKey(gpa, io, tid, .{ .enum_type = .{ .generated_union_tag = ini.union_type } });
     defer gop.deinit();
+    if (gop == .existing) return .{ .existing = gop.existing };
     wip_depth += 1;
     errdefer wip_depth -= 1;
 
@@ -9022,21 +8977,12 @@ pub fn getDeclaredOpaqueType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.P
     zir_index: TrackedInst.Index,
     captures: []const CaptureValue,
 }) Allocator.Error!WipContainerType.Result {
-    var gop = while (true) {
-        var g = try ip.getOrPutKey(gpa, io, tid, .{ .opaque_type = .{ .declared = .{
-            .zir_index = ini.zir_index,
-            .captures = .{ .external = ini.captures },
-        } } });
-        if (g == .existing) {
-            const existing = g.existing;
-            g.deinit();
-            // Another analysis thread may still be building this type (issue #6).
-            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
-            continue; // its builder gave up; look it up again
-        }
-        break g;
-    };
+    var gop = try ip.getOrPutContainerKey(gpa, io, tid, .{ .opaque_type = .{ .declared = .{
+        .zir_index = ini.zir_index,
+        .captures = .{ .external = ini.captures },
+    } } });
     defer gop.deinit();
+    if (gop == .existing) return .{ .existing = gop.existing };
     wip_depth += 1;
     errdefer wip_depth -= 1;
 
