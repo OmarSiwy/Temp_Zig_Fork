@@ -3337,8 +3337,9 @@ pub fn markDependeeOutdated(
     SemaParallel.lockGraph(zcu);
     defer SemaParallel.unlockGraph(zcu);
     SemaParallel.noteManyReady(zcu);
-    // The dependency lists are written under the side lock (`PerThread.addDependency`,
-    // `resetUnit`). Lock order: graph, then side.
+    // The dependency lists are written under the side lock (`PerThread.addDependencyInner`,
+    // `resetUnit`). Lock order: graph, then side. Dependencies of units that are being analyzed may
+    // still be missing from them; see `SemaParallel.Pending` for why that is fine.
     SemaParallel.lockSide(zcu);
     defer SemaParallel.unlockSide(zcu);
     var it = zcu.intern_pool.dependencyIterator(dependee);
@@ -3991,6 +3992,7 @@ pub fn resetUnit(zcu: *Zcu, unit: AnalUnit) void {
     // The same holds while workers run in a non-incremental build: claims make sure each unit runs
     // once, and retries happen in the serial tail (issue #11).
     if (zcu.sema.active and !zcu.comp.config.incremental) return;
+    SemaParallel.assertNothingPending(zcu, unit);
     SemaParallel.lockSide(zcu);
     defer SemaParallel.unlockSide(zcu);
 
@@ -4111,9 +4113,25 @@ pub fn addUnitReference(
     ref_src: LazySrcLoc,
     inline_frame: InlineReferenceFrame.Index.Optional,
 ) Allocator.Error!void {
-    const gpa = zcu.gpa;
+    if (SemaParallel.pendingFor(zcu, src_unit)) |pending| return pending.unit_refs.append(zcu.gpa, .{
+        .unit = src_unit,
+        .referenced = referenced_unit,
+        .src = ref_src,
+        .inline_frame = inline_frame,
+    });
     SemaParallel.lockSide(zcu);
     defer SemaParallel.unlockSide(zcu);
+    return zcu.addUnitReferenceInner(src_unit, referenced_unit, ref_src, inline_frame);
+}
+/// Assumes that the side lock is held if analysis threads run.
+pub fn addUnitReferenceInner(
+    zcu: *Zcu,
+    src_unit: AnalUnit,
+    referenced_unit: AnalUnit,
+    ref_src: LazySrcLoc,
+    inline_frame: InlineReferenceFrame.Index.Optional,
+) Allocator.Error!void {
+    const gpa = zcu.gpa;
 
     zcu.clearCachedResolvedReferences();
 
@@ -4139,9 +4157,18 @@ pub fn addUnitReference(
 }
 
 pub fn addTypeReference(zcu: *Zcu, src_unit: AnalUnit, referenced_type: InternPool.Index, ref_src: LazySrcLoc) Allocator.Error!void {
-    const gpa = zcu.gpa;
+    if (SemaParallel.pendingFor(zcu, src_unit)) |pending| return pending.type_refs.append(zcu.gpa, .{
+        .unit = src_unit,
+        .referenced = referenced_type,
+        .src = ref_src,
+    });
     SemaParallel.lockSide(zcu);
     defer SemaParallel.unlockSide(zcu);
+    return zcu.addTypeReferenceInner(src_unit, referenced_type, ref_src);
+}
+/// Assumes that the side lock is held if analysis threads run.
+pub fn addTypeReferenceInner(zcu: *Zcu, src_unit: AnalUnit, referenced_type: InternPool.Index, ref_src: LazySrcLoc) Allocator.Error!void {
+    const gpa = zcu.gpa;
 
     zcu.clearCachedResolvedReferences();
 

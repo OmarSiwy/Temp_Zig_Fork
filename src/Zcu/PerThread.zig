@@ -2075,7 +2075,9 @@ fn analyzeNavVal(
         const type_unit: AnalUnit = .wrap(.{ .nav_ty = nav_id });
         const prev_type_failed = Zcu.SemaParallel.unitFailed(zcu, type_unit);
         zcu.resetUnit(type_unit);
-        try pt.addDependency(type_unit, .{ .nav_val = nav_id }); // inferred type depends on the value (that's us!)
+        // The inferred type depends on the value (that's us!). `type_unit` is not on the stack, so with
+        // analysis threads this is written at once, not buffered until a unit ends.
+        try pt.addDependency(type_unit, .{ .nav_val = nav_id });
         if (comp.debugIncremental()) {
             const info = try zcu.incremental_debug_state.getUnitInfo(gpa, type_unit);
             info.last_update_gen = zcu.generation;
@@ -4651,12 +4653,20 @@ pub fn uavValue(pt: Zcu.PerThread, val: Value) Zcu.SemaError!Value {
 
 pub fn addDependency(pt: Zcu.PerThread, unit: AnalUnit, dependee: InternPool.Dependee) Allocator.Error!void {
     const zcu = pt.zcu;
-    const gpa = zcu.comp.gpa;
     if (!zcu.comp.config.incremental) return; // dependencies are only used by later updates
+    if (Zcu.SemaParallel.pendingFor(zcu, unit)) |pending| {
+        return pending.deps.append(zcu.comp.gpa, .{ .unit = unit, .dependee = dependee });
+    }
     // The dependency lists are global. While analysis threads run they share the side lock
     // with `resetUnit`, which removes from the same lists.
     Zcu.SemaParallel.lockSide(zcu);
     defer Zcu.SemaParallel.unlockSide(zcu);
+    return pt.addDependencyInner(unit, dependee);
+}
+/// Assumes that the side lock is held if analysis threads run.
+pub fn addDependencyInner(pt: Zcu.PerThread, unit: AnalUnit, dependee: InternPool.Dependee) Allocator.Error!void {
+    const zcu = pt.zcu;
+    const gpa = zcu.comp.gpa;
     try zcu.intern_pool.addDependency(gpa, unit, dependee);
     if (zcu.comp.debugIncremental()) {
         const info = try zcu.incremental_debug_state.getUnitInfo(gpa, unit);

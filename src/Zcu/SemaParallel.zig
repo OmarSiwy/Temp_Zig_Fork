@@ -101,6 +101,7 @@ pub const Thread = struct {
     /// go stale within an update; `beginUpdate` drops them, because a later update can move the
     /// ZIR instructions they were computed from.
     identities: Zcu.Identity.Cache = .empty,
+    pending: Pending = .{},
     stats: SemaStats = .{},
 
     comptime {
@@ -112,7 +113,54 @@ pub const Thread = struct {
         t.held.deinit(gpa);
         t.quota_edges.deinit(gpa);
         t.identities.deinit(gpa);
+        t.pending.deinit(gpa);
         t.* = undefined;
+    }
+};
+
+/// Dependencies and references found by the units on one thread's stack, not yet in the shared
+/// tables (issue #11, change 5). `endUnit` applies a unit's entries under one `side_mutex` hold,
+/// before it gives up the claim.
+///
+/// Only the unit on top of the stack adds entries, and a unit ends before the one below it
+/// continues. So the entries of the unit which ends are always at the end of each list.
+///
+/// The delay cannot change which units are found outdated. While workers run, a walk over the
+/// dependents of a unit skips every unit that is neither outdated nor potentially outdated, and a
+/// claimed unit is neither, from `beginUnit` until the workers stop. References are read only after
+/// analysis.
+pub const Pending = struct {
+    deps: std.ArrayList(Dep) = .empty,
+    unit_refs: std.ArrayList(UnitRef) = .empty,
+    type_refs: std.ArrayList(TypeRef) = .empty,
+
+    pub const Dep = struct { unit: AnalUnit, dependee: InternPool.Dependee };
+    pub const UnitRef = struct {
+        unit: AnalUnit,
+        referenced: AnalUnit,
+        src: Zcu.LazySrcLoc,
+        /// Already in `Zcu.inline_reference_frames`: frames are not buffered.
+        inline_frame: Zcu.InlineReferenceFrame.Index.Optional,
+    };
+    pub const TypeRef = struct { unit: AnalUnit, referenced: InternPool.Index, src: Zcu.LazySrcLoc };
+
+    fn deinit(p: *Pending, gpa: Allocator) void {
+        p.deps.deinit(gpa);
+        p.unit_refs.deinit(gpa);
+        p.type_refs.deinit(gpa);
+    }
+
+    fn assertEmpty(p: *const Pending) void {
+        assert(p.deps.items.len == 0);
+        assert(p.unit_refs.items.len == 0);
+        assert(p.type_refs.items.len == 0);
+    }
+
+    /// Index of the first entry of `unit`, whose entries are the last ones in `items`.
+    fn firstOf(comptime T: type, items: []const T, unit: AnalUnit) usize {
+        var first = items.len;
+        while (first > 0 and items[first - 1].unit == unit) first -= 1;
+        return first;
     }
 };
 
@@ -233,8 +281,8 @@ pub const State = struct {
     wait_mutex: Io.Mutex = .init,
 
     /// Guards the tables analysis writes on any thread: failed and transitive-failed units,
-    /// compile logs, exports, references, global assembly, test functions, the embed table and
-    /// time-report counters. A leaf lock.
+    /// compile logs, exports, dependencies, references, global assembly, test functions, the embed
+    /// table and time-report counters. A leaf lock.
     side_mutex: Io.Mutex = .init,
 
     pub fn init(s: *State, gpa: Allocator, config: Config, thread_ids: usize) Allocator.Error!void {
@@ -406,6 +454,51 @@ pub fn markDeferring(pt: Zcu.PerThread) void {
     const t = thread(pt.zcu, pt.tid);
     if (!t.deferring) log.debug("thread {d}: deferring", .{@backingInt(pt.tid)});
     t.deferring = true;
+}
+
+/// Where to put a dependency or reference of `unit`, or `null` to write the shared table directly:
+/// no workers run, or `unit` is not the one this thread is analyzing. The second case is the type
+/// unit taken by `claimImplicit`, which is settled in the middle of the analysis of its value.
+pub fn pendingFor(zcu: *Zcu, unit: AnalUnit) ?*Pending {
+    if (!zcu.sema.active) return null;
+    const t = thread(zcu, current_tid);
+    const stack = t.in_progress.keys();
+    if (stack.len == 0 or stack[stack.len - 1] != unit) return null;
+    return &t.pending;
+}
+
+/// Applies the buffered entries of `unit` in the order they were added. Caller still owns the claim
+/// and holds no lock. The entries are gone afterwards, even on failure.
+fn flushPending(pt: Zcu.PerThread, unit: AnalUnit) Allocator.Error!void {
+    const zcu = pt.zcu;
+    const p = &thread(zcu, pt.tid).pending;
+    const first_dep = Pending.firstOf(Pending.Dep, p.deps.items, unit);
+    const first_unit_ref = Pending.firstOf(Pending.UnitRef, p.unit_refs.items, unit);
+    const first_type_ref = Pending.firstOf(Pending.TypeRef, p.type_refs.items, unit);
+    const deps = p.deps.items[first_dep..];
+    const unit_refs = p.unit_refs.items[first_unit_ref..];
+    const type_refs = p.type_refs.items[first_type_ref..];
+    if (deps.len == 0 and unit_refs.len == 0 and type_refs.len == 0) return;
+    defer {
+        p.deps.shrinkRetainingCapacity(first_dep);
+        p.unit_refs.shrinkRetainingCapacity(first_unit_ref);
+        p.type_refs.shrinkRetainingCapacity(first_type_ref);
+    }
+
+    lockSide(zcu);
+    defer unlockSide(zcu);
+    for (deps) |d| try pt.addDependencyInner(d.unit, d.dependee);
+    for (unit_refs) |r| try zcu.addUnitReferenceInner(r.unit, r.referenced, r.src, r.inline_frame);
+    for (type_refs) |r| try zcu.addTypeReferenceInner(r.unit, r.referenced, r.src);
+}
+
+/// For `Zcu.resetUnit`: an entry added before the reset must not be applied after it.
+pub fn assertNothingPending(zcu: *Zcu, unit: AnalUnit) void {
+    if (!std.debug.runtime_safety or !zcu.sema.active) return;
+    const p = &thread(zcu, current_tid).pending;
+    for (p.deps.items) |d| assert(d.unit != unit);
+    for (p.unit_refs.items) |r| assert(r.unit != unit);
+    for (p.type_refs.items) |r| assert(r.unit != unit);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -583,6 +676,13 @@ pub fn endUnit(pt: Zcu.PerThread, unit: AnalUnit, failed: bool) void {
         }
         return;
     }
+    // Out of memory here fails the unit, as it would have done in the middle of its analysis.
+    const ok = if (flushPending(pt, unit)) !failed else |err| switch (err) {
+        error.OutOfMemory => oom: {
+            zcu.comp.setAllocFailure();
+            break :oom false;
+        },
+    };
     lockClaims(zcu);
     defer unlockClaims(zcu);
     const entry = s.claims.getPtr(unit).?;
@@ -592,12 +692,12 @@ pub fn endUnit(pt: Zcu.PerThread, unit: AnalUnit, failed: bool) void {
         s.deferred.append(zcu.gpa, unit) catch zcu.comp.setAllocFailure();
         t.stats.deferrals += 1;
     } else {
-        entry.state = if (failed) .done_failed else .done_ok;
+        entry.state = if (ok) .done_ok else .done_failed;
     }
     wakeSleepers(zcu, unit);
     // Last step, after the claim entry (#11): a reader that sees the bit sees everything the
     // unit wrote. Failed and deferred units keep going through the table.
-    if (!failed and !t.deferring) s.done_bits.setDone(zcu.gpa, unit) catch zcu.comp.setAllocFailure();
+    if (ok and !t.deferring) s.done_bits.setDone(zcu.gpa, unit) catch zcu.comp.setAllocFailure();
 }
 
 /// The obvious twin of the done-bit fast path: the claim table must agree.
@@ -767,6 +867,7 @@ fn workerLoop(pt: Zcu.PerThread, run: UnitRunner) void {
             error.Canceled => {},
         };
         assert(t.in_progress.count() == 0);
+        t.pending.assertEmpty();
         t.deferring = false;
         releaseHeld(pt) catch zcu.comp.setAllocFailure();
         finished = unit;
@@ -1060,4 +1161,16 @@ pub fn printStats(zcu: *Zcu) void {
     var w: std.Io.Writer = .fixed(&buf);
     total.print(&w) catch {};
     std.debug.print("{s}", .{w.buffered()});
+}
+
+test "Pending.firstOf finds the entries of the nested unit only" {
+    const outer: AnalUnit = .wrap(.{ .memoized_state = .main });
+    const nested: AnalUnit = .wrap(.{ .memoized_state = .panic });
+    const ref: Pending.TypeRef = .{ .unit = outer, .referenced = .none, .src = undefined };
+    var refs: [3]Pending.TypeRef = @splat(ref);
+    refs[2].unit = nested;
+    try std.testing.expectEqual(2, Pending.firstOf(Pending.TypeRef, &refs, nested));
+    try std.testing.expectEqual(0, Pending.firstOf(Pending.TypeRef, refs[0..2], outer));
+    try std.testing.expectEqual(2, Pending.firstOf(Pending.TypeRef, refs[0..2], nested));
+    try std.testing.expectEqual(0, Pending.firstOf(Pending.TypeRef, refs[0..0], outer));
 }
