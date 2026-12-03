@@ -2733,6 +2733,17 @@ fn joinLlvmParts(comp: *const Compilation, zcu: *const Zcu) bool {
     };
 }
 
+/// Whether a part that is not joined is written as a thin module: bitcode with a module summary,
+/// so that whoever links can import functions across the parts (issue #9). `-flto=thin` with one
+/// part, or with parts that are joined, writes no summary, as upstream does.
+fn llvmPartsThin(comp: *const Compilation) bool {
+    return switch (comp.config.lto) {
+        .thin => true,
+        .full => unreachable, // joined
+        .none => false,
+    };
+}
+
 /// The object files LLVM writes for the ZCU, which every linker that consumes LLVM output takes as
 /// inputs. With LTO they hold bitcode. One path, unless `llvmPartCount` allows more; then also one
 /// if there is module-level assembly, or if the parts are joined for LTO (see `joinLlvmParts`).
@@ -3602,6 +3613,7 @@ fn flushLlvmPart(
         .asm_path = null,
         .opt_ir_path = null,
         .opt_bc_path = null,
+        .thin = comp.llvmPartsThin(),
     });
     return &.{};
 }

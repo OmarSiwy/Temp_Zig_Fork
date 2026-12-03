@@ -22,6 +22,7 @@
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/Analysis/AliasAnalysis.h>
+#include <llvm/Analysis/ModuleSummaryAnalysis.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -390,6 +391,8 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
     // Initialize the PassManager
     if (opt_level == OptimizationLevel::O0) {
       module_pm = pass_builder.buildO0DefaultPipeline(opt_level, static_cast<ThinOrFullLTOPhase>(options->lto));
+    } else if (options->thin_summary) {
+      module_pm = pass_builder.buildThinLTOPreLinkDefaultPipeline(opt_level);
     } else if (options->lto) {
       module_pm = pass_builder.buildLTOPreLinkDefaultPipeline(opt_level);
     } else {
@@ -431,7 +434,16 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
     }
 
     if (dest_bin && options->lto) {
-        WriteBitcodeToFile(llvm_module, *dest_bin);
+        if (options->thin_summary) {
+            // The summary is what makes this a ThinLTO module: the thin link reads nothing else. The
+            // hash is what the caches of the thin backends key on. Both pre-link pipelines end by
+            // naming every global, which the summary needs.
+            const ModuleSummaryIndex &index = module_am.getResult<ModuleSummaryIndexAnalysis>(llvm_module);
+            WriteBitcodeToFile(llvm_module, *dest_bin, /*ShouldPreserveUseListOrder=*/false, &index,
+                /*GenerateHash=*/true);
+        } else {
+            WriteBitcodeToFile(llvm_module, *dest_bin);
+        }
     }
     if (dest_bitcode) {
         WriteBitcodeToFile(llvm_module, *dest_bitcode);

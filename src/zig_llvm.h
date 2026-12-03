@@ -84,6 +84,9 @@ struct ZigLLVMEmitOptions {
     // this memory with `disposeMessage`.
     char **llvm_ir_out;
     ZigLLVMCoverageOptions coverage;
+    // Write `bin_filename` as a ThinLTO module: the ThinLTO pre-link pipeline, then bitcode with a
+    // module summary and hash (fork issue #9). `lto` must be `ThinPreLink`.
+    bool thin_summary;
 };
 
 // synchronize with llvm/include/Object/Archive.h::Object::Archive::Kind

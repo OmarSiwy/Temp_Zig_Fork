@@ -112,6 +112,7 @@ pub const TargetMachine = opaque {
         bitcode_filename: ?[*:0]const u8,
         llvm_ir_out: ?*?[*:0]u8,
         coverage: Coverage,
+        thin_summary: bool,
 
         pub const LtoPhase = enum(c_int) {
             None,

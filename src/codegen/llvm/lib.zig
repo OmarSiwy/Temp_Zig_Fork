@@ -305,6 +305,10 @@ pub const EmitOptions = struct {
     asm_path: ?[:0]const u8,
     opt_ir_path: ?[:0]const u8,
     opt_bc_path: ?[:0]const u8,
+    /// Write `bin_paths[0]` as a thin module instead: bitcode after the ThinLTO pre-link pipeline,
+    /// with the summary that lets other modules import from it. For one part of a build with
+    /// several LLVM parts (issue #9), whatever `-flto` says.
+    thin: bool = false,
 };
 pub fn emit(
     comp: *Compilation,
@@ -389,7 +393,7 @@ pub fn emit(
         .is_small = optimize_mode == .small,
         .time_report_out = null, // set below to make sure it's only set for a single `emitToFile`
         .tsan = comp.config.any_sanitize_thread,
-        .lto = switch (comp.config.lto) {
+        .lto = if (options.thin) .ThinPreLink else switch (comp.config.lto) {
             .none => .None,
             .thin => .ThinPreLink,
             .full => .FullPreLink,
@@ -431,7 +435,12 @@ pub fn emit(
             .TraceStores = false,
             .CollectControlFlow = false,
         },
+        .thin_summary = options.thin,
     };
+    if (options.thin) {
+        assert(options.bin_paths.len == 1);
+        assert(options.asm_path == null);
+    }
     if (options.asm_path != null and bin_path != null) {
         if (target_machine.emitToFile(module, &error_message, &lowered_options)) {
             return diags.fail("LLVM failed to emit bin={s} ir={s}: {s}", .{
