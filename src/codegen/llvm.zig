@@ -321,6 +321,15 @@ pub const Object = struct {
         return renamed;
     }
 
+    /// `--debug-llvm-name-clash`: makes up one name for two things, as two equal content hashes
+    /// would, to test that nothing is emitted after that.
+    pub fn debugNameClash(o: *Object) Allocator.Error!void {
+        for (0..2) |_| {
+            const name = try o.uniqueName(try o.builder.strtabString("__zig_debug_name_clash"));
+            _ = try o.builder.addVariable(name, .i8, .default);
+        }
+    }
+
     /// Parts refer to each other's symbols by name, so a name must be unique in the whole ZCU. The
     /// builder would silently number a duplicate, and references would bind to the wrong one.
     /// `uniqueName` reports the first duplicate of a name. This stops what gets past it.

@@ -1991,6 +1991,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 cache.hash.addOptional(sema_config.reproducible);
                 cache.hash.add(sema_config.name_hash_seed);
             }
+            // A build with this fails, and must not be answered with the output of one without.
+            if (sema_config.llvm_name_clash) cache.hash.addBytes("llvm-name-clash");
         }
         // The actual emit paths don't matter. They're only user-specified if we aren't using the
         // cache! However, it does matter whether the files are emitted at all.

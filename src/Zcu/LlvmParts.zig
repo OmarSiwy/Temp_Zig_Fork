@@ -257,4 +257,7 @@ pub fn finish(pt: Zcu.PerThread) link.Error!void {
         if (part.object.?.error_name_table != .none) break true;
     } else false;
     if (wants_error_names) _ = try zcu.llvm_parts[0].object.?.getErrorNameTable();
+
+    // The last point at which a name is made up. `Compilation.flush` is already running.
+    if (zcu.sema.config.llvm_name_clash) try zcu.llvm_parts[0].object.?.debugNameClash();
 }

@@ -44,6 +44,10 @@ pub const Config = struct {
     /// Debugging aid (#8): give every reified type the same `type_hash`, to test that
     /// `Sema.checkReified` notices. Only Debug compilers have that check, and this option.
     reify_hash_collide: bool = false,
+    /// Debugging aid (#8): with several LLVM parts, make up one symbol name for two things while
+    /// the parts are flushed, to test that a clash found that late is an error and leaves no
+    /// output. Only compilers with debug extensions have this option.
+    llvm_name_clash: bool = false,
 };
 
 /// One switch per output path with a fixed order (#12). Turn one off if its check fails.

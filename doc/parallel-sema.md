@@ -70,6 +70,7 @@ orders and 6 runs with 4 threads.
 | `--debug-sema-stats` | Prints per-thread counts: units per kind, claims, waits, deferrals, idle time, done-bit hits and lock wait times. |
 | `--debug-parallel-update-min=N` | Later incremental updates use threads only if at least N units are outdated (default 256). |
 | `--debug-reify-hash-collide` | Debug compilers only. Gives all reified types the same hash, to test the check for merged types (`checkReified` in `src/Sema.zig`). |
+| `--debug-llvm-name-clash` | Compilers with debug extensions only. With `-fllvm-parts` above 1, gives two LLVM symbols one name while the parts are flushed, to test that this is an error and that no output is written. |
 
 ## Other flags
 

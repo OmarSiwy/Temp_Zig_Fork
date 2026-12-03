@@ -343,11 +343,31 @@ race, random edits). Write those as `test/incremental` cases and run them with
 ### P7 (issue #8): remaining
 
 Linker names (`link.uavName`, `link.lazyName`) and `NameClashTable` are written but not yet
-compiled or run; `test/sema_order/run.sh` covers the names. The C and LLVM backends do not claim
-their names in the table. The table in `Zcu/Identity.zig`'s header
+compiled or run; `test/sema_order/run.sh` covers the names. The C backend does not claim its
+names in the table. The table in `Zcu/Identity.zig`'s header
 comment is the specification. Adding a new non-exhaustive index type to the intern pool will
 fail to compile in `Identity.hashAny` on purpose: map it to an identity, or whitelist it if
 it is a plain value, as `VectorIndex` is.
+
+C2, LLVM symbol names: written, never compiled or run. With several LLVM parts, a part that
+makes up one symbol name for two different things used to panic (`Object.assertUnusedName`). Now
+`Object.uniqueName` records the name (`NameClashTable.addLlvm`), gives the second thing a name of
+its own so that lowering can go on, and the build fails with an error that names
+`--name-hash-seed`. Nothing is written after that: `Compilation.update` asks for errors before
+`flush`; `flushLlvmParts` returns after `LlvmParts.finish`, before a part is serialized;
+`flushLlvmPart` returns before it compiles its part; `flush` returns before the joined module is
+emitted; and a panic guards the point where the ZCU objects go to the linker. `assertUnusedName`
+stays for a second duplicate of one name. With one part nothing here runs.
+
+Two things differ from the plan. The names are not claimed in the table by identity: the part
+that defines two things sees both, so the check that fired before is the one that fires now, and
+a claim would add a lock and a map entry per symbol, a nav as a second kind of owner, and a change
+to every caller of `claim`, to find a case that is an undefined symbol at link anyway. And the
+debug option does not truncate identities: that trips the frontend's own check first, and LLVM
+finds its clash during analysis, where every error already stops the build. To test the new stop,
+`--debug-llvm-name-clash` (compilers with debug extensions) makes part 0 name two globals alike
+at the end of `LlvmParts.finish`, inside `Compilation.flush`. Check: the last line of
+`test/llvm_parts/run.sh`, which `test/parallel_all.sh` runs; `skip` without debug extensions.
 
 ## 7. Where things are
 

@@ -7,6 +7,8 @@
 # 3. Gate 4: a call across parts is still inlined in ReleaseFast.
 # 4. In Debug, where each part becomes its own object file, the executable has the same bytes on every
 #    run (issue #12), with one analysis thread and with eight.
+# 5. Two symbols with one name (issue #8) are an error, and no executable is written. Needs a
+#    compiler with debug extensions, which can make that happen.
 #
 # Usage: test/llvm_parts/run.sh <zig>
 set -eu
@@ -99,5 +101,26 @@ if grep -q 'ret i32' "$tmp/sum.ll"; then
 else
     echo "FAIL did not find the function to check"
     fail=1
+fi
+
+# Two different things with one content hash get one symbol name. `--debug-llvm-name-clash` makes
+# that happen at the last moment it can, while the parts are flushed, where an error no longer
+# stops the build by itself.
+rm -f "$tmp/exe"
+if build -ODebug -fllvm-parts=4 --debug-llvm-name-clash "$dir/main.zig" 2>"$tmp/clash.log"; then
+    if grep -q 'has no effect' "$tmp/clash.log"; then
+        echo "skip an LLVM name clash is an error and leaves no output (no debug extensions)"
+    else
+        echo "FAIL an LLVM name clash did not fail the build"
+        fail=1
+    fi
+elif ! grep -q "got the LLVM symbol name '__zig_debug_name_clash'" "$tmp/clash.log"; then
+    echo "FAIL an LLVM name clash failed the build with another error: $(head -1 "$tmp/clash.log")"
+    fail=1
+elif [ -e "$tmp/exe" ]; then
+    echo "FAIL an LLVM name clash left an executable"
+    fail=1
+else
+    echo "ok   an LLVM name clash is an error and leaves no output"
 fi
 exit $fail

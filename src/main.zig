@@ -823,6 +823,9 @@ const compile_usage =
     \\                               only if at least n units are outdated (default 256)
     \\  --debug-reify-hash-collide   Give all reified types the same hash, to test the check
     \\                               that Debug compilers have against that
+    \\  --debug-llvm-name-clash      With -fllvm-parts above 1, give two LLVM symbols one name
+    \\                               when the parts are flushed, to test that this is an error
+    \\                               and that no output is written
     \\
 ;
 
@@ -1281,6 +1284,12 @@ fn buildOutputType(
                             sema_config.reify_hash_collide = true;
                         } else {
                             warn("Zig was compiled without debug extensions or not in Debug mode. --debug-reify-hash-collide has no effect.", .{});
+                        }
+                    } else if (mem.eql(u8, arg, "--debug-llvm-name-clash")) {
+                        if (build_options.enable_debug_extensions) {
+                            sema_config.llvm_name_clash = true;
+                        } else {
+                            warn("Zig was compiled without debug extensions. --debug-llvm-name-clash has no effect.", .{});
                         }
                     } else if (mem.cutPrefix(u8, arg, "--name-hash-seed=")) |str| {
                         sema_config.name_hash_seed = std.fmt.parseUnsigned(u64, str, 10) catch |err| {
