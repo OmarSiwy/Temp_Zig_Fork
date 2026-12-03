@@ -1,0 +1,673 @@
+//! Parallel semantic analysis: per-thread analysis state, unit claims, the worker loop and
+//! deferral. See issues #4 (per-thread state, deferral), #7 (workers) and #3 (analysis order).
+//!
+//! With `Config.threads == 1` none of the locking paths here run: `State.active` stays false and
+//! every function returns early, so the single-threaded compiler behaves exactly as upstream.
+//!
+//! Lock order, outermost first:
+//!   `wait_mutex` -> `claim_mutex` -> `side_mutex`
+//! Every lock is a leaf with respect to analysis: no thread claims a unit, waits for a unit or
+//! starts code generation while it holds one of them.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+const log = std.log.scoped(.sema_parallel);
+
+const Zcu = @import("../Zcu.zig");
+const InternPool = @import("../InternPool.zig");
+const AnalUnit = InternPool.AnalUnit;
+const Compilation = @import("../Compilation.zig");
+const SemaStats = @import("../SemaStats.zig");
+const Type = @import("../Type.zig");
+
+/// Requested by the user on the command line.
+pub const Config = struct {
+    /// Number of analysis threads. 1 means upstream's single-threaded path.
+    threads: u32 = 1,
+    /// Order in which ready units are picked. Anything but `.default` is a debugging aid (#3).
+    order: Order = .default,
+    /// Debugging aid (#4): defer every Nth unit, to test that a retry leaves nothing behind.
+    defer_every: u32 = 0,
+    /// Print `SemaStats` after each update.
+    stats: bool = false,
+};
+
+pub const Order = union(enum) {
+    default,
+    reverse,
+    shuffle: u64,
+
+    pub fn parse(text: []const u8) ?Order {
+        if (std.mem.eql(u8, text, "default")) return .default;
+        if (std.mem.eql(u8, text, "reverse")) return .reverse;
+        if (std.mem.cutPrefix(u8, text, "shuffle:")) |seed| {
+            return .{ .shuffle = std.fmt.parseInt(u64, seed, 10) catch return null };
+        }
+        return null;
+    }
+};
+
+/// Analysis state owned by exactly one thread id.
+pub const Thread = struct {
+    /// Units this thread is analyzing, outermost first. Replaces upstream's global
+    /// `Zcu.analysis_in_progress`; dependency-loop errors walk this stack.
+    in_progress: std.array_hash_map.Auto(AnalUnit, ?*const Zcu.DependencyReason) align(std.atomic.cache_line) = .empty,
+    prog_node: std.Progress.Node = .none,
+    timer: ?Compilation.Timer = null,
+    /// Set when the unit on top of the stack must be retried in the serial tail instead of
+    /// failing. Stays set while the stack unwinds; cleared when this thread's stack is empty.
+    deferring: bool = false,
+    /// The unit this thread is blocked on. Guarded by `State.wait_mutex`.
+    waiting_on: ?AnalUnit = null,
+    /// Counts units ended on this thread, for `Config.defer_every`.
+    defer_counter: u32 = 0,
+    /// Units queued by this thread while it was building a type (#6). They are claimed as
+    /// `.held` so no other thread starts them before the type is finished.
+    held: std.ArrayList(AnalUnit) = .empty,
+    stats: SemaStats = .{},
+
+    comptime {
+        assert(@alignOf(Thread) >= std.atomic.cache_line);
+    }
+
+    fn deinit(t: *Thread, gpa: Allocator) void {
+        t.in_progress.deinit(gpa);
+        t.held.deinit(gpa);
+        t.* = undefined;
+    }
+};
+
+pub const ClaimState = enum(u8) {
+    /// Queued while its owner was building a type. Released when the type is finished.
+    held,
+    /// Taken from the ready set by its owner, which will analyze it next.
+    picked,
+    running,
+    done_ok,
+    done_failed,
+    /// Will be retried in the serial tail.
+    deferred,
+};
+
+pub const Claim = struct {
+    state: ClaimState,
+    owner: Zcu.PerThread.Id,
+};
+
+pub const State = struct {
+    config: Config = .{},
+    /// One per thread id. Allocated in `init`.
+    threads: []Thread = &.{},
+    /// True only while worker threads run. Every lock below is skipped while false.
+    active: bool = false,
+    /// True when results must not depend on analysis order (#5): parallel builds and shuffled order.
+    order_independent: bool = false,
+    /// True while the serial tail re-runs deferred units.
+    in_serial_tail: bool = false,
+    rng: std.Random.DefaultPrng = .init(0),
+
+    /// Guards `claims`, `deferred`, `in_flight`, `done`, and `Zcu.outdated`,
+    /// `Zcu.potentially_outdated` and `Zcu.outdated_ready` while `active`.
+    claim_mutex: Io.Mutex = .init,
+    /// Broadcast whenever a claim changes state or a unit becomes ready.
+    claim_cond: Io.Condition = .init,
+    claims: std.AutoHashMapUnmanaged(AnalUnit, Claim) = .empty,
+    /// Units to retry in the serial tail.
+    deferred: std.ArrayList(AnalUnit) = .empty,
+    /// Top-level units being analyzed right now.
+    in_flight: u32 = 0,
+    done: bool = false,
+
+    /// Guards every `Thread.waiting_on`. Taken before `claim_mutex`.
+    wait_mutex: Io.Mutex = .init,
+
+    /// Guards the tables analysis writes on any thread: failed and transitive-failed units,
+    /// compile logs, exports, references, global assembly, test functions, the embed table and
+    /// time-report counters. A leaf lock.
+    side_mutex: Io.Mutex = .init,
+
+    pub fn init(s: *State, gpa: Allocator, config: Config, thread_ids: usize) Allocator.Error!void {
+        assert(s.threads.len == 0);
+        s.config = config;
+        s.threads = try gpa.alloc(Thread, thread_ids);
+        for (s.threads) |*t| t.* = .{};
+        s.rng = .init(switch (config.order) {
+            .shuffle => |seed| seed,
+            else => 0,
+        });
+        s.order_independent = config.threads > 1 or config.order != .default;
+    }
+
+    pub fn deinit(s: *State, gpa: Allocator) void {
+        for (s.threads) |*t| t.deinit(gpa);
+        gpa.free(s.threads);
+        s.threads = &.{};
+        s.claims.deinit(gpa);
+        s.deferred.deinit(gpa);
+    }
+};
+
+/// The thread id of the analysis worker running on this OS thread. Analysis code that has no
+/// `PerThread` at hand (the queueing functions on `Zcu`) uses it.
+threadlocal var current_tid: Zcu.PerThread.Id = .main;
+
+fn nsSince(io: Io, start: Io.Timestamp) u64 {
+    const ns = start.untilNow(io, .awake).nanoseconds;
+    return if (ns < 0) 0 else @intCast(ns);
+}
+
+pub fn thread(zcu: *Zcu, tid: Zcu.PerThread.Id) *Thread {
+    return &zcu.sema.threads[@backingInt(tid)];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Locks used from other files. Each is a no-op unless worker threads are running.
+
+pub fn lockSide(zcu: *Zcu) void {
+    if (zcu.sema.active) zcu.sema.side_mutex.lockUncancelable(zcu.comp.io);
+}
+pub fn unlockSide(zcu: *Zcu) void {
+    if (zcu.sema.active) zcu.sema.side_mutex.unlock(zcu.comp.io);
+}
+pub fn lockGraph(zcu: *Zcu) void {
+    if (zcu.sema.active) zcu.sema.claim_mutex.lockUncancelable(zcu.comp.io);
+}
+pub fn unlockGraph(zcu: *Zcu) void {
+    if (zcu.sema.active) {
+        zcu.sema.claim_cond.broadcast(zcu.comp.io);
+        zcu.sema.claim_mutex.unlock(zcu.comp.io);
+    }
+}
+
+/// Whether `unit` has a recorded failure. Locks `side_mutex` while workers run, because other
+/// threads may be inserting into the same maps.
+pub fn unitFailed(zcu: *Zcu, unit: AnalUnit) bool {
+    lockSide(zcu);
+    defer unlockSide(zcu);
+    return zcu.failed_analysis.contains(unit) or zcu.transitive_failed_analysis.contains(unit);
+}
+
+pub fn isTestFunction(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
+    lockSide(zcu);
+    defer unlockSide(zcu);
+    return zcu.test_functions.contains(nav);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-thread stack (#4)
+
+pub fn enterUnit(pt: Zcu.PerThread, unit: AnalUnit, reason: ?*const Zcu.DependencyReason) Allocator.Error!void {
+    const t = thread(pt.zcu, pt.tid);
+    try t.in_progress.putNoClobber(pt.zcu.gpa, unit, reason);
+}
+
+pub fn leaveUnit(pt: Zcu.PerThread, unit: AnalUnit) void {
+    const t = thread(pt.zcu, pt.tid);
+    assert(t.in_progress.swapRemove(unit));
+}
+
+pub fn onMyStack(pt: Zcu.PerThread, unit: AnalUnit) bool {
+    return thread(pt.zcu, pt.tid).in_progress.contains(unit);
+}
+
+pub fn inProgress(pt: Zcu.PerThread) *std.array_hash_map.Auto(AnalUnit, ?*const Zcu.DependencyReason) {
+    return &thread(pt.zcu, pt.tid).in_progress;
+}
+
+pub fn isDeferring(pt: Zcu.PerThread) bool {
+    return thread(pt.zcu, pt.tid).deferring;
+}
+
+/// Marks the unit on top of this thread's stack, and every unit below it, for a retry in the
+/// serial tail. Returns `error.AnalysisFail` so the existing failure path unwinds the stack.
+pub fn deferTop(pt: Zcu.PerThread) error{AnalysisFail} {
+    markDeferring(pt);
+    return error.AnalysisFail;
+}
+
+/// Like `deferTop`, for callers inside `Sema` that return through `Sema.failTransitive`.
+pub fn markDeferring(pt: Zcu.PerThread) void {
+    assert(!pt.zcu.sema.in_serial_tail);
+    const t = thread(pt.zcu, pt.tid);
+    if (!t.deferring) log.debug("thread {d}: deferring", .{@backingInt(pt.tid)});
+    t.deferring = true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claims (#7)
+
+pub const BeginResult = union(enum) {
+    /// Run the upstream logic: decide whether the unit is outdated. The claim mutex is held while
+    /// workers run; `Begin.decide` releases it.
+    check,
+    /// Another thread analyzed the unit during this update.
+    settled_ok,
+    settled_failed,
+};
+
+pub const Begin = struct {
+    pt: Zcu.PerThread,
+    unit: AnalUnit,
+    result: BeginResult,
+    locked: bool,
+    claimed: bool = false,
+
+    /// Records the upstream decision. If the unit is outdated, this thread now owns it.
+    pub fn decide(b: *Begin, was_outdated: bool) Allocator.Error!void {
+        const zcu = b.pt.zcu;
+        if (was_outdated and shouldForceDefer(b.pt)) thread(zcu, b.pt.tid).deferring = true;
+        if (!b.locked) {
+            b.claimed = was_outdated;
+            return;
+        }
+        defer {
+            b.locked = false;
+            unlockGraph(zcu);
+        }
+        if (!was_outdated) return;
+        try zcu.sema.claims.put(zcu.gpa, b.unit, .{ .state = .running, .owner = b.pt.tid });
+        thread(zcu, b.pt.tid).stats.claims += 1;
+        b.claimed = true;
+    }
+
+    /// Releases the claim mutex without deciding, on an error path.
+    pub fn abandon(b: *Begin) void {
+        if (b.locked) {
+            b.locked = false;
+            unlockGraph(b.pt.zcu);
+        }
+    }
+
+    /// Ends the unit if this thread claimed it. Call exactly once, after analysis.
+    pub fn end(b: *Begin, failed: bool) void {
+        if (b.claimed) endUnit(b.pt, b.unit, failed);
+    }
+};
+
+/// Starts the claim protocol for `unit`. While workers run, returns with the claim mutex held
+/// (`.check`), or after waiting for another thread to finish the unit (`.settled_*`).
+pub fn beginUnit(pt: Zcu.PerThread, unit: AnalUnit) (Allocator.Error || error{AnalysisFail})!Begin {
+    const zcu = pt.zcu;
+    const s = &zcu.sema;
+    if (!s.active) {
+        if (s.claims.count() != 0) {
+            if (s.claims.get(unit)) |entry| {
+                assert(entry.state == .deferred);
+                return deferTop(pt);
+            }
+        }
+        return .{ .pt = pt, .unit = unit, .result = .check, .locked = false };
+    }
+
+    try releaseHeld(pt);
+    const io = zcu.comp.io;
+    s.claim_mutex.lockUncancelable(io);
+    while (true) {
+        const entry = s.claims.get(unit) orelse break;
+        switch (entry.state) {
+            .held, .picked => if (entry.owner == pt.tid) break,
+            .running => assert(entry.owner != pt.tid), // callers check `onMyStack` first
+            .done_ok => {
+                s.claim_mutex.unlock(io);
+                return .{ .pt = pt, .unit = unit, .result = .settled_ok, .locked = false };
+            },
+            .done_failed => {
+                s.claim_mutex.unlock(io);
+                return .{ .pt = pt, .unit = unit, .result = .settled_failed, .locked = false };
+            },
+            .deferred => {
+                s.claim_mutex.unlock(io);
+                return deferTop(pt);
+            },
+        }
+        // Owned by another thread.
+        s.claim_mutex.unlock(io);
+        try waitFor(pt, unit);
+        s.claim_mutex.lockUncancelable(io);
+    }
+    return .{ .pt = pt, .unit = unit, .result = .check, .locked = true };
+}
+
+fn ownerIfRunning(s: *State, unit: AnalUnit) ?Zcu.PerThread.Id {
+    const entry = s.claims.get(unit) orelse return null;
+    return switch (entry.state) {
+        .held, .picked, .running => entry.owner,
+        .done_ok, .done_failed, .deferred => null,
+    };
+}
+
+/// Blocks until `unit` is no longer owned by another thread, or defers if waiting would close a
+/// cycle of waits (a dependency loop; see #7).
+fn waitFor(pt: Zcu.PerThread, unit: AnalUnit) error{AnalysisFail}!void {
+    const zcu = pt.zcu;
+    const s = &zcu.sema;
+    const io = zcu.comp.io;
+    const me = thread(zcu, pt.tid);
+
+    // A thread building a type never blocks (rule W1, #6): it defers instead, so a thread
+    // waiting for that type can always make progress.
+    if (InternPool.wip_depth > 0) return deferTop(pt);
+    // Units this thread queued may be what the owner is waiting for.
+    releaseHeld(pt) catch return deferTop(pt);
+
+    {
+        s.wait_mutex.lockUncancelable(io);
+        defer s.wait_mutex.unlock(io);
+        s.claim_mutex.lockUncancelable(io);
+        defer s.claim_mutex.unlock(io);
+        // Re-read under the locks: the owner seen by the caller may have finished since.
+        var t = ownerIfRunning(s, unit) orelse return;
+        var steps: usize = 0;
+        while (s.threads[@backingInt(t)].waiting_on) |u| : (steps += 1) {
+            assert(steps <= s.threads.len); // one hop per thread
+            t = ownerIfRunning(s, u) orelse break;
+            if (t == pt.tid) return deferTop(pt); // a cycle of waits is a dependency loop
+        }
+        me.waiting_on = unit;
+    }
+    defer {
+        s.wait_mutex.lockUncancelable(io);
+        me.waiting_on = null;
+        s.wait_mutex.unlock(io);
+    }
+
+    const start: Io.Timestamp = .now(io, .awake);
+    me.stats.claim_waits += 1;
+    s.claim_mutex.lockUncancelable(io);
+    defer s.claim_mutex.unlock(io);
+    while (ownerIfRunning(s, unit) != null) s.claim_cond.waitUncancelable(io, &s.claim_mutex);
+    me.stats.claim_wait_ns += nsSince(io, start);
+}
+
+/// Marks `unit` finished. Must be the last thing done for the unit.
+pub fn endUnit(pt: Zcu.PerThread, unit: AnalUnit, failed: bool) void {
+    const zcu = pt.zcu;
+    const s = &zcu.sema;
+    const t = thread(zcu, pt.tid);
+    t.stats.units[@backingInt(unit.kind)] += 1;
+    if (!s.active) {
+        // Single-threaded deferral (forced by `--debug-defer-every`, or a branch-quota failure
+        // under `--debug-sema-order`): remember the unit so requests for it defer too.
+        if (t.deferring) {
+            s.claims.put(zcu.gpa, unit, .{ .state = .deferred, .owner = pt.tid }) catch zcu.comp.setAllocFailure();
+            s.deferred.append(zcu.gpa, unit) catch zcu.comp.setAllocFailure();
+            t.stats.deferrals += 1;
+        }
+        return;
+    }
+    const io = zcu.comp.io;
+    s.claim_mutex.lockUncancelable(io);
+    defer s.claim_mutex.unlock(io);
+    const entry = s.claims.getPtr(unit).?;
+    assert(entry.owner == pt.tid);
+    if (t.deferring) {
+        entry.state = .deferred;
+        s.deferred.append(zcu.gpa, unit) catch zcu.comp.setAllocFailure();
+        t.stats.deferrals += 1;
+    } else {
+        entry.state = if (failed) .done_failed else .done_ok;
+    }
+    s.claim_cond.broadcast(io);
+}
+
+/// For a declaration without a type annotation, analyzing its value also settles its type unit
+/// (`Zcu.PerThread.analyzeNavVal`). Takes that unit for this thread if it is still outdated and no
+/// other thread owns it. If this returns true, call `endUnit` for it once the type is published.
+pub fn claimImplicit(pt: Zcu.PerThread, unit: AnalUnit) Allocator.Error!bool {
+    const zcu = pt.zcu;
+    const s = &zcu.sema;
+    lockGraph(zcu);
+    defer unlockGraph(zcu);
+    if (s.active) {
+        if (ownerIfRunning(s, unit)) |owner| {
+            if (owner != pt.tid) return false;
+        }
+    }
+    if (!zcu.clearOutdatedState(unit)) return false;
+    if (s.active) try s.claims.put(zcu.gpa, unit, .{ .state = .running, .owner = pt.tid });
+    return true;
+}
+
+/// Called by the queueing functions on `Zcu`. While workers run and this thread is building a
+/// type, the unit is claimed as `.held` so other threads cannot start it before the type is
+/// complete. Caller holds the graph lock.
+pub fn noteQueued(zcu: *Zcu, unit: AnalUnit) void {
+    const s = &zcu.sema;
+    if (!s.active) return;
+    if (InternPool.wip_depth == 0) return;
+    const tid = current_tid;
+    s.claims.put(zcu.gpa, unit, .{ .state = .held, .owner = tid }) catch {
+        zcu.comp.setAllocFailure();
+        return;
+    };
+    thread(zcu, tid).held.append(zcu.gpa, unit) catch zcu.comp.setAllocFailure();
+}
+
+/// Releases units this thread queued while building types, once it is no longer building one.
+fn releaseHeld(pt: Zcu.PerThread) Allocator.Error!void {
+    const zcu = pt.zcu;
+    const t = thread(zcu, pt.tid);
+    if (t.held.items.len == 0 or InternPool.wip_depth > 0) return;
+    const s = &zcu.sema;
+    const io = zcu.comp.io;
+    s.claim_mutex.lockUncancelable(io);
+    defer s.claim_mutex.unlock(io);
+    for (t.held.items) |unit| {
+        const entry = s.claims.get(unit) orelse continue;
+        if (entry.state == .held and entry.owner == pt.tid) _ = s.claims.remove(unit);
+    }
+    t.held.clearRetainingCapacity();
+    s.claim_cond.broadcast(io);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Picking ready units (#3, #7)
+
+/// Picks a ready unit by the configured order, skipping units another thread owns.
+/// Caller holds the graph lock if workers run.
+pub fn pickReady(zcu: *Zcu) ?AnalUnit {
+    const s = &zcu.sema;
+    const funcs = zcu.outdated_ready.funcs.keys();
+    const other = zcu.outdated_ready.other.keys();
+    const total = funcs.len + other.len;
+    if (total == 0) return null;
+
+    const start: usize = switch (s.config.order) {
+        // Functions first, as upstream: they feed codegen sooner.
+        .default => 0,
+        .reverse => total - 1,
+        .shuffle => s.rng.random().uintLessThan(usize, total),
+    };
+    var i: usize = 0;
+    while (i < total) : (i += 1) {
+        const at = switch (s.config.order) {
+            .reverse => total - 1 - i,
+            else => (start + i) % total,
+        };
+        const unit: AnalUnit = if (at < funcs.len) .wrap(.{ .func = funcs[at] }) else other[at - funcs.len];
+        if (s.active and s.claims.contains(unit)) continue;
+        return unit;
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workers (#7)
+
+const UnitRunner = *const fn (pt: Zcu.PerThread, unit: AnalUnit) (Allocator.Error || Io.Cancelable)!void;
+
+/// Runs the parallel phase: `worker_count` workers, the calling thread being one of them.
+/// Returns when no unit is ready and none is running.
+pub fn runWorkers(pt: Zcu.PerThread, worker_count: u32, run: UnitRunner) (Allocator.Error || Io.Cancelable)!void {
+    const zcu = pt.zcu;
+    const s = &zcu.sema;
+    const io = zcu.comp.io;
+    assert(worker_count > 1);
+    assert(!s.active);
+    assert(s.claims.count() == 0);
+    assert(s.deferred.items.len == 0);
+
+    s.active = true;
+    s.done = false;
+    s.in_flight = 0;
+    InternPool.parallel_active = true;
+    defer {
+        s.active = false;
+        InternPool.parallel_active = false;
+    }
+
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    var started: u32 = 1;
+    while (started < worker_count) : (started += 1) {
+        group.concurrent(io, workerMain, .{ zcu, run }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => break, // fewer workers; correctness does not depend on the count
+        };
+    }
+    log.debug("parallel analysis: {d} workers", .{started});
+    workerLoop(pt, run);
+    try group.await(io);
+}
+
+fn workerMain(zcu: *Zcu, run: UnitRunner) void {
+    const io = zcu.comp.io;
+    const tid: Zcu.PerThread.Id = .acquire(io);
+    defer tid.release(io);
+    const active = zcu.activate(tid);
+    defer active.deactivate();
+    workerLoop(active.pt, run);
+}
+
+fn workerLoop(pt: Zcu.PerThread, run: UnitRunner) void {
+    current_tid = pt.tid;
+    const zcu = pt.zcu;
+    const s = &zcu.sema;
+    const io = zcu.comp.io;
+    const t = thread(zcu, pt.tid);
+
+    while (true) { // ends when `s.done` is set: no unit ready and none in flight
+        const unit: AnalUnit = blk: {
+            s.claim_mutex.lockUncancelable(io);
+            defer s.claim_mutex.unlock(io);
+            const idle_start: Io.Timestamp = .now(io, .awake);
+            while (true) {
+                if (s.done) return;
+                if (pickReady(zcu)) |unit| {
+                    s.claims.put(zcu.gpa, unit, .{ .state = .picked, .owner = pt.tid }) catch {
+                        zcu.comp.setAllocFailure();
+                        s.done = true;
+                        s.claim_cond.broadcast(io);
+                        return;
+                    };
+                    s.in_flight += 1;
+                    t.stats.idle_ns += nsSince(io, idle_start);
+                    break :blk unit;
+                }
+                if (s.in_flight == 0) {
+                    s.done = true;
+                    s.claim_cond.broadcast(io);
+                    return;
+                }
+                s.claim_cond.waitUncancelable(io, &s.claim_mutex);
+            }
+        };
+
+        run(pt, unit) catch |err| switch (err) {
+            error.OutOfMemory => zcu.comp.setAllocFailure(),
+            error.Canceled => {},
+        };
+        assert(t.in_progress.count() == 0);
+        t.deferring = false;
+        releaseHeld(pt) catch zcu.comp.setAllocFailure();
+
+        s.claim_mutex.lockUncancelable(io);
+        defer s.claim_mutex.unlock(io);
+        // A picked unit that turned out not to need analysis was never claimed as running.
+        if (s.claims.getPtr(unit)) |entry| {
+            if (entry.state == .picked) entry.state = .done_ok;
+        }
+        s.in_flight -= 1;
+        s.claim_cond.broadcast(io);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serial tail (#4)
+
+/// Puts deferred units back into the outdated set, in source order, for a single-threaded retry.
+/// Returns whether there is anything to retry.
+pub fn requeueDeferred(zcu: *Zcu) Allocator.Error!bool {
+    const s = &zcu.sema;
+    assert(!s.active);
+    s.claims.clearRetainingCapacity();
+    if (s.deferred.items.len == 0) return false;
+    const gpa = zcu.gpa;
+
+    sortBySourcePosition(zcu, s.deferred.items);
+    log.debug("serial tail: retrying {d} units", .{s.deferred.items.len});
+    for (s.deferred.items) |unit| {
+        zcu.resetUnit(unit);
+        _ = zcu.global_assembly.swapRemove(unit);
+        if (zcu.outdated.contains(unit)) continue;
+        try zcu.outdated.put(gpa, unit, 0);
+        switch (unit.unwrap()) {
+            .func => |func| try zcu.outdated_ready.funcs.put(gpa, func, {}),
+            else => try zcu.outdated_ready.other.put(gpa, unit, {}),
+        }
+    }
+    s.deferred.clearRetainingCapacity();
+    s.in_serial_tail = true;
+    return true;
+}
+
+/// Sorts units by a key that does not depend on analysis order: unit kind, then the fully
+/// qualified name of the declaration or type it belongs to.
+pub fn sortBySourcePosition(zcu: *Zcu, units: []AnalUnit) void {
+    std.mem.sort(AnalUnit, units, zcu, struct {
+        fn lessThan(z: *Zcu, a: AnalUnit, b: AnalUnit) bool {
+            const ka = sortKey(z, a);
+            const kb = sortKey(z, b);
+            return switch (std.mem.order(u8, ka.name, kb.name)) {
+                .lt => true,
+                .gt => false,
+                .eq => @backingInt(ka.kind) < @backingInt(kb.kind),
+            };
+        }
+    }.lessThan);
+}
+
+const SortKey = struct { name: []const u8, kind: AnalUnit.Kind };
+
+fn sortKey(zcu: *Zcu, unit: AnalUnit) SortKey {
+    const ip = &zcu.intern_pool;
+    const name: []const u8 = switch (unit.unwrap()) {
+        .nav_val, .nav_ty => |nav| ip.getNav(nav).fqn.toSlice(ip),
+        .func => |func| ip.getNav(zcu.funcInfo(func).owner_nav).fqn.toSlice(ip),
+        .type_layout, .struct_defaults => |ty| Type.fromInterned(ty).containerTypeName(ip).fqn.toSlice(ip),
+        .@"comptime" => |cu| Type.fromInterned(zcu.namespacePtr(ip.getComptimeUnit(cu).namespace).owner_type)
+            .containerTypeName(ip).fqn.toSlice(ip),
+        .memoized_state => |stage| @tagName(stage),
+    };
+    return .{ .name = name, .kind = unit.kind };
+}
+
+/// Debugging aid for #4: returns true when this unit should be deferred on purpose.
+pub fn shouldForceDefer(pt: Zcu.PerThread) bool {
+    const s = &pt.zcu.sema;
+    if (s.config.defer_every == 0 or s.in_serial_tail) return false;
+    const t = thread(pt.zcu, pt.tid);
+    t.defer_counter += 1;
+    return t.defer_counter % s.config.defer_every == 0;
+}
+
+/// Sums every thread's counters into one table and prints it.
+pub fn printStats(zcu: *Zcu) void {
+    var total: SemaStats = .{};
+    for (zcu.sema.threads) |*t| total.add(&t.stats);
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    total.print(&w) catch {};
+    std.debug.print("{s}", .{w.buffered()});
+}

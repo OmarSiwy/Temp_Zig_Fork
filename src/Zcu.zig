@@ -44,6 +44,7 @@ const LlvmObject = @import("codegen/llvm.zig").Object;
 const debugLogScopeEnabled = @import("main.zig").debugLogScopeEnabled;
 const dev = @import("dev.zig");
 const Zoir = std.zig.Zoir;
+pub const SemaParallel = @import("Zcu/SemaParallel.zig");
 const ZonGen = std.zig.ZonGen;
 
 comptime {
@@ -85,10 +86,9 @@ codegen_prog_node: std.Progress.Node,
 /// completed (since semantic analysis could trigger more codegen work).
 pending_codegen_jobs: std.atomic.Value(u32),
 
-/// This is the progress node *under* `sema_prog_node` which is currently running.
-/// When we have to pause to analyze something else, we just temporarily rename this node.
-/// Eventually, when we thread semantic analysis, we will want one of these per thread.
-cur_sema_prog_node: std.Progress.Node,
+/// Threading and ordering of semantic analysis, and the per-thread analysis state that used to
+/// live here (`analysis_in_progress`, `cur_sema_prog_node`, `cur_analysis_timer`). See issue #4.
+sema: SemaParallel.State,
 
 /// Used by AstGen worker to load and store ZIR cache.
 global_zir_cache: Cache.Directory,
@@ -238,9 +238,6 @@ failed_files: std.array_hash_map.Auto(File.Index, ?[]u8),
 /// Essentially the entire pipeline after AstGen, including Sema, codegen, and link, is skipped.
 /// Reset to `false` at the start of each update in `Compilation.update`.
 skip_analysis_this_update: bool,
-/// Value explains why this `AnalUnit` is being analyzed. It is `null` for the topmost analysis
-/// (index 0), and non-`null` for all others.
-analysis_in_progress: std.array_hash_map.Auto(AnalUnit, ?*const DependencyReason),
 /// The ErrorMsg memory is owned by the `AnalUnit`, using Module's general purpose allocator.
 failed_analysis: std.array_hash_map.Auto(AnalUnit, *ErrorMsg),
 /// This `AnalUnit` failed semantic analysis because it required analysis of another `AnalUnit` which itself failed.
@@ -340,15 +337,11 @@ std_lang_decl_values: StdLangDecl.Memoized,
 
 incremental_debug_state: if (build_options.enable_debug_extensions) IncrementalDebugState else void,
 
-/// Times semantic analysis of the current `AnalUnit`. When we pause to analyze a different unit,
-/// this timer must be temporarily paused and resumed later.
-cur_analysis_timer: ?Compilation.Timer,
-
 codegen_task_pool: CodegenTaskPool,
 
 generation: u32,
 
-/// Only accessed from the Sema thread.
+/// Atomic while analysis threads run (`SemaParallel.State.active`).
 anon_name_counter: u32,
 
 pub const DependencyReason = struct {
@@ -2933,7 +2926,7 @@ pub fn reset(zcu: *Zcu, arena: Allocator) Allocator.Error!void {
     zcu.failed_imports.clearRetainingCapacity();
     for (zcu.failed_files.values()) |maybe_msg| if (maybe_msg) |msg| gpa.free(msg);
     zcu.failed_files.clearRetainingCapacity();
-    zcu.analysis_in_progress.clearRetainingCapacity();
+    for (zcu.sema.threads) |*t| t.in_progress.clearRetainingCapacity();
     for (zcu.failed_analysis.values()) |msg| msg.destroy(gpa);
     zcu.failed_analysis.clearRetainingCapacity();
     zcu.transitive_failed_analysis.clearRetainingCapacity();
@@ -3001,6 +2994,7 @@ pub fn reset(zcu: *Zcu, arena: Allocator) Allocator.Error!void {
     zcu.intern_pool.deinit(gpa, io);
     zcu.intern_pool = .empty;
     try zcu.intern_pool.init(gpa, io, comp.thread_limit);
+    try zcu.sema.init(gpa, zcu.sema.config, zcu.intern_pool.locals.len);
 
     {
         const active = zcu.acquire();
@@ -3068,7 +3062,7 @@ pub fn deinit(zcu: *Zcu) void {
         zcu.failed_imports.deinit(gpa);
         for (zcu.failed_files.values()) |maybe_msg| if (maybe_msg) |msg| gpa.free(msg);
         zcu.failed_files.deinit(gpa);
-        zcu.analysis_in_progress.deinit(gpa);
+        zcu.sema.deinit(gpa);
         for (zcu.failed_analysis.values()) |msg| msg.destroy(gpa);
         zcu.failed_analysis.deinit(gpa);
         zcu.transitive_failed_analysis.deinit(gpa);
@@ -3334,6 +3328,12 @@ pub fn markDependeeOutdated(
 ) !void {
     const gpa = zcu.comp.gpa;
     deps_log.debug("outdated dependee: {f}", .{zcu.fmtDependee(dependee)});
+    SemaParallel.lockGraph(zcu);
+    defer SemaParallel.unlockGraph(zcu);
+    // The dependency lists are written under the side lock (`PerThread.addDependency`,
+    // `resetUnit`). Lock order: graph, then side.
+    SemaParallel.lockSide(zcu);
+    defer SemaParallel.unlockSide(zcu);
     var it = zcu.intern_pool.dependencyIterator(dependee);
     if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(zcu.comp.io);
     defer if (std.debug.runtime_safety) zcu.outdated_lock.unlock(zcu.comp.io);
@@ -3389,6 +3389,10 @@ pub fn markDependeeOutdated(
 }
 
 pub fn markPoDependeeUpToDate(zcu: *Zcu, dependee: InternPool.Dependee) !void {
+    SemaParallel.lockGraph(zcu);
+    defer SemaParallel.unlockGraph(zcu);
+    SemaParallel.lockSide(zcu);
+    defer SemaParallel.unlockSide(zcu);
     if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(zcu.comp.io);
     defer if (std.debug.runtime_safety) zcu.outdated_lock.unlock(zcu.comp.io);
     try markPoDependeeUpToDateInner(zcu, dependee);
@@ -3500,6 +3504,13 @@ pub fn findOutdatedToAnalyze(zcu: *Zcu) Allocator.Error!?AnalUnit {
     // TODO: perhaps we should also experiment with *avoiding* functions if the codegen/link queue
     // is backed up (for instance due to a very large function). That could help minimize blocking
     // on the main thread in `CodegenTaskPool.start` waiting for the linker to catch up.
+    if (zcu.sema.config.order != .default) {
+        // `--debug-sema-order` (issue #3): pick among all ready units by the requested order.
+        if (SemaParallel.pickReady(zcu)) |unit| {
+            log.debug("findOutdatedToAnalyze: {f}", .{zcu.fmtAnalUnit(unit)});
+            return unit;
+        }
+    }
     if (zcu.outdated_ready.funcs.count() > 0) {
         const unit: AnalUnit = .wrap(.{ .func = zcu.outdated_ready.funcs.keys()[0] });
         log.debug("findOutdatedToAnalyze: {f}", .{zcu.fmtAnalUnit(unit)});
@@ -3828,6 +3839,11 @@ pub fn ensureFuncBodyAnalysisQueued(zcu: *Zcu, func: InternPool.Index) !void {
     const io = comp.io;
     const ip = &zcu.intern_pool;
     assert(func == ip.unwrapCoercedFunc(func)); // analyze the body of the original function, not a coerced one
+    // While analysis threads run, setting the "wanted" bit and queueing must be one step under the
+    // graph lock; otherwise another thread could see the bit set before the unit is queued and
+    // conclude that the unit is already analyzed.
+    SemaParallel.lockGraph(zcu);
+    defer SemaParallel.unlockGraph(zcu);
     if (ip.setWantRuntimeFnAnalysis(io, func)) {
         // This is the first reference to this function, so we must ensure it will be analyzed.
         if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(zcu.comp.io);
@@ -3836,6 +3852,7 @@ pub fn ensureFuncBodyAnalysisQueued(zcu: *Zcu, func: InternPool.Index) !void {
         try zcu.outdated_ready.funcs.ensureUnusedCapacity(gpa, 1);
         zcu.outdated.putAssumeCapacityNoClobber(.wrap(.{ .func = func }), 0);
         zcu.outdated_ready.funcs.putAssumeCapacityNoClobber(func, {});
+        SemaParallel.noteQueued(zcu, .wrap(.{ .func = func }));
         zcu.updateTracyOutdatedPlots();
     }
 }
@@ -3845,6 +3862,9 @@ pub fn ensureNavValAnalysisQueued(zcu: *Zcu, nav: InternPool.Nav.Index) !void {
     const gpa = comp.gpa;
     const io = comp.io;
     const ip = &zcu.intern_pool;
+    // See `ensureFuncBodyAnalysisQueued` for why this is locked before the bit is set.
+    SemaParallel.lockGraph(zcu);
+    defer SemaParallel.unlockGraph(zcu);
     if (ip.setWantNavAnalysis(io, nav)) {
         // This is the first reference to this function, so we must ensure it will be analyzed.
         if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(zcu.comp.io);
@@ -3855,6 +3875,8 @@ pub fn ensureNavValAnalysisQueued(zcu: *Zcu, nav: InternPool.Nav.Index) !void {
         zcu.outdated.putAssumeCapacityNoClobber(.wrap(.{ .nav_ty = nav }), 0);
         zcu.outdated_ready.other.putAssumeCapacityNoClobber(.wrap(.{ .nav_val = nav }), {});
         zcu.outdated_ready.other.putAssumeCapacityNoClobber(.wrap(.{ .nav_ty = nav }), {});
+        SemaParallel.noteQueued(zcu, .wrap(.{ .nav_val = nav }));
+        SemaParallel.noteQueued(zcu, .wrap(.{ .nav_ty = nav }));
         zcu.updateTracyOutdatedPlots();
     }
 }
@@ -3866,12 +3888,15 @@ pub fn queueComptimeUnitAnalysis(zcu: *Zcu, cu: InternPool.ComptimeUnit.Id) Allo
     const gpa = comp.gpa;
     const io = comp.io;
     const unit: AnalUnit = .wrap(.{ .@"comptime" = cu });
+    SemaParallel.lockGraph(zcu);
+    defer SemaParallel.unlockGraph(zcu);
     if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(io);
     defer if (std.debug.runtime_safety) zcu.outdated_lock.unlock(io);
     try zcu.outdated.ensureUnusedCapacity(gpa, 1);
     try zcu.outdated_ready.other.ensureUnusedCapacity(gpa, 1);
     zcu.outdated.putAssumeCapacityNoClobber(unit, 0);
     zcu.outdated_ready.other.putAssumeCapacityNoClobber(unit, {});
+    SemaParallel.noteQueued(zcu, unit);
     zcu.updateTracyOutdatedPlots();
 }
 
@@ -3947,6 +3972,8 @@ pub fn resetUnit(zcu: *Zcu, unit: AnalUnit) void {
         // This is the first time `unit` is being analyzed, so there is no stale data to clear.
         return;
     }
+    SemaParallel.lockSide(zcu);
+    defer SemaParallel.unlockSide(zcu);
 
     // Compile errors
     if (zcu.failed_analysis.fetchSwapRemove(unit)) |kv| {
@@ -4048,6 +4075,8 @@ pub fn resetUnit(zcu: *Zcu, unit: AnalUnit) void {
 }
 
 pub fn addInlineReferenceFrame(zcu: *Zcu, frame: InlineReferenceFrame) Allocator.Error!Zcu.InlineReferenceFrame.Index {
+    SemaParallel.lockSide(zcu);
+    defer SemaParallel.unlockSide(zcu);
     const frame_idx: InlineReferenceFrame.Index = zcu.free_inline_reference_frames.pop() orelse idx: {
         _ = try zcu.inline_reference_frames.addOne(zcu.gpa);
         break :idx @fromBackingInt(@intCast(zcu.inline_reference_frames.items.len - 1));
@@ -4064,6 +4093,8 @@ pub fn addUnitReference(
     inline_frame: InlineReferenceFrame.Index.Optional,
 ) Allocator.Error!void {
     const gpa = zcu.gpa;
+    SemaParallel.lockSide(zcu);
+    defer SemaParallel.unlockSide(zcu);
 
     zcu.clearCachedResolvedReferences();
 
@@ -4090,6 +4121,8 @@ pub fn addUnitReference(
 
 pub fn addTypeReference(zcu: *Zcu, src_unit: AnalUnit, referenced_type: InternPool.Index, ref_src: LazySrcLoc) Allocator.Error!void {
     const gpa = zcu.gpa;
+    SemaParallel.lockSide(zcu);
+    defer SemaParallel.unlockSide(zcu);
 
     zcu.clearCachedResolvedReferences();
 
@@ -4156,6 +4189,8 @@ pub fn getTarget(zcu: *const Zcu) *const Target {
 
 pub fn addGlobalAssembly(zcu: *Zcu, unit: AnalUnit, source: []const u8) !void {
     const gpa = zcu.gpa;
+    SemaParallel.lockSide(zcu);
+    defer SemaParallel.unlockSide(zcu);
     const gop = try zcu.global_assembly.getOrPut(gpa, unit);
     if (gop.found_existing) {
         const new_value = try gpa.print("{s}\n{s}", .{ gop.value_ptr.*, source });
@@ -4621,14 +4656,15 @@ pub fn fileRootType(zcu: *const Zcu, file_index: File.Index) InternPool.Index {
     const ip = &zcu.intern_pool;
     const file_index_unwrapped = file_index.unwrap(ip);
     const files = ip.getLocalShared(file_index_unwrapped.tid).files.acquire();
-    return files.view().items(.root_type)[file_index_unwrapped.index];
+    return @atomicLoad(InternPool.Index, &files.view().items(.root_type)[file_index_unwrapped.index], .acquire);
 }
 
 pub fn setFileRootType(zcu: *Zcu, file_index: File.Index, root_type: InternPool.Index) void {
     const ip = &zcu.intern_pool;
     const file_index_unwrapped = file_index.unwrap(ip);
     const files = ip.getLocalShared(file_index_unwrapped.tid).files.acquire();
-    files.view().items(.root_type)[file_index_unwrapped.index] = root_type;
+    // Atomic: another analysis thread may read it while this one publishes it (issue #6).
+    @atomicStore(InternPool.Index, &files.view().items(.root_type)[file_index_unwrapped.index], root_type, .release);
 }
 
 pub fn navSrcLoc(zcu: *const Zcu, nav_index: InternPool.Nav.Index) LazySrcLoc {
@@ -5432,18 +5468,20 @@ const TrackedUnitSema = struct {
     old_name: ?[std.Progress.Node.max_name_len]u8,
     old_analysis_timer: ?Compilation.Timer,
     analysis_timer_decl: ?InternPool.TrackedInst.Index,
+    tid: PerThread.Id,
     pub fn end(tus: TrackedUnitSema, zcu: *Zcu) void {
         const comp = zcu.comp;
         const io = comp.io;
+        const st = SemaParallel.thread(zcu, tus.tid);
         if (tus.old_name) |old_name| {
             zcu.sema_prog_node.completeOne(); // we're just renaming, but it's effectively completion
-            zcu.cur_sema_prog_node.setName(&old_name);
+            st.prog_node.setName(&old_name);
         } else {
-            zcu.cur_sema_prog_node.end();
-            zcu.cur_sema_prog_node = .none;
+            st.prog_node.end();
+            st.prog_node = .none;
         }
         report_time: {
-            const sema_ns = zcu.cur_analysis_timer.?.finish(io) orelse break :report_time;
+            const sema_ns = st.timer.?.finish(io) orelse break :report_time;
             const zir_decl = tus.analysis_timer_decl orelse break :report_time;
             comp.mutex.lockUncancelable(io);
             defer comp.mutex.unlock(io);
@@ -5458,29 +5496,31 @@ const TrackedUnitSema = struct {
             gop.value_ptr.ns += sema_ns;
             gop.value_ptr.count += 1;
         }
-        zcu.cur_analysis_timer = tus.old_analysis_timer;
-        if (zcu.cur_analysis_timer) |*t| t.@"resume"(io);
+        st.timer = tus.old_analysis_timer;
+        if (st.timer) |*t| t.@"resume"(io);
     }
 };
-pub fn trackUnitSema(zcu: *Zcu, name: []const u8, zir_inst: ?InternPool.TrackedInst.Index) TrackedUnitSema {
+pub fn trackUnitSema(zcu: *Zcu, tid: PerThread.Id, name: []const u8, zir_inst: ?InternPool.TrackedInst.Index) TrackedUnitSema {
     const comp = zcu.comp;
     const io = comp.io;
-    if (zcu.cur_analysis_timer) |*t| t.pause(io);
-    const old_analysis_timer = zcu.cur_analysis_timer;
-    zcu.cur_analysis_timer = zcu.comp.startTimer();
+    const st = SemaParallel.thread(zcu, tid);
+    if (st.timer) |*t| t.pause(io);
+    const old_analysis_timer = st.timer;
+    st.timer = zcu.comp.startTimer();
     const old_name: ?[std.Progress.Node.max_name_len]u8 = old_name: {
-        if (zcu.cur_sema_prog_node.index == .none) {
-            zcu.cur_sema_prog_node = zcu.sema_prog_node.start(name, 0);
+        if (st.prog_node.index == .none) {
+            st.prog_node = zcu.sema_prog_node.start(name, 0);
             break :old_name null;
         }
-        const old_name = zcu.cur_sema_prog_node.getName();
-        zcu.cur_sema_prog_node.setName(name);
+        const old_name = st.prog_node.getName();
+        st.prog_node.setName(name);
         break :old_name old_name;
     };
     return .{
         .old_name = old_name,
         .old_analysis_timer = old_analysis_timer,
         .analysis_timer_decl = zir_inst,
+        .tid = tid,
     };
 }
 
@@ -5712,7 +5752,6 @@ pub fn dumpStats(zcu: *const Zcu, arena: Allocator) Allocator.Error!void {
         \\    -> `File` objects          {s: >7}            {Bi: >10.2}
         \\  embed_table                  {d: >7} capacity = {Bi: >10.2}
         \\  module_roots                 {d: >7} capacity = {Bi: >10.2}
-        \\  analysis_in_progress         {d: >7} capacity = {Bi: >10.2}
         \\  potentially_outdated         {d: >7} capacity = {Bi: >10.2}
         \\  outdated                     {d: >7} capacity = {Bi: >10.2}
         \\  outdated_ready.funcs         {d: >7} capacity = {Bi: >10.2}
@@ -5749,8 +5788,6 @@ pub fn dumpStats(zcu: *const Zcu, arena: Allocator) Allocator.Error!void {
         zcu.module_roots.capacity() * (@sizeOf(*Module) + @sizeOf(File.Index.Optional)),
         zcu.alive_files.capacity(),
         zcu.alive_files.capacity() * (@sizeOf(File.Index) + @sizeOf(File.Reference)),
-        zcu.analysis_in_progress.capacity(),
-        zcu.analysis_in_progress.capacity() * (@sizeOf(AnalUnit) + @sizeOf(?*DependencyReason)),
         zcu.potentially_outdated.capacity(),
         zcu.potentially_outdated.capacity() * (@sizeOf(AnalUnit) + @sizeOf(u32)),
         zcu.outdated.capacity(),

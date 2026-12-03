@@ -1548,6 +1548,8 @@ pub const CreateOptions = struct {
     debug_compiler_runtime_libs: ?std.lang.Optimize = null,
     debug_compile_errors: bool = false,
     debug_incremental: bool = false,
+    /// Threads and ordering for semantic analysis (`--sema-threads`, `--debug-sema-order`).
+    sema_config: Zcu.SemaParallel.Config = .{},
     /// Normally when you create a `Compilation`, Zig will automatically build
     /// and link in required dependencies, such as compiler-rt and libc. When
     /// building such dependencies themselves, this flag must be set to avoid
@@ -2027,7 +2029,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 .codegen_prog_node = .none,
                 .pending_codegen_jobs = .init(0),
 
-                .cur_sema_prog_node = .none,
+                .sema = .{ .config = options.sema_config },
 
                 .global_zir_cache = global_zir_cache,
                 .local_zir_cache = local_zir_cache,
@@ -2055,7 +2057,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 .failed_imports = .empty,
                 .failed_files = .empty,
                 .skip_analysis_this_update = false,
-                .analysis_in_progress = .empty,
                 .failed_analysis = .empty,
                 .transitive_failed_analysis = .empty,
                 .dependency_loops = .empty,
@@ -2098,8 +2099,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 .std_lang_decl_values = .initFill(.none),
 
                 .incremental_debug_state = if (build_options.enable_debug_extensions) .init,
-
-                .cur_analysis_timer = null,
 
                 .codegen_task_pool = try .init(arena),
 
@@ -2976,7 +2975,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     }
 
     if (comp.zcu) |zcu| {
-        assert(zcu.cur_analysis_timer == null);
+        for (zcu.sema.threads) |*t| assert(t.timer == null);
 
         // TODO: doing this in `resolveReferences` later could avoid adding inputs for dead embedfiles. Investigate!
         for (zcu.embed_table.keys()) |embed_file| {
@@ -3011,7 +3010,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
         defer active.release();
         const pt = active.pt;
 
-        assert(zcu.cur_analysis_timer == null);
+        for (zcu.sema.threads) |*t| assert(t.timer == null);
 
         if (!zcu.skip_analysis_this_update) {
             if (comp.config.is_test) {

@@ -2728,8 +2728,12 @@ pub fn failWithOwnedErrorMsg(sema: *Sema, block: ?*Block, err_msg: *Zcu.ErrorMsg
 
     err_msg.reference_trace_root = sema.owner.toOptional();
 
-    try zcu.failed_analysis.putNoClobber(gpa, sema.owner, err_msg);
-    assert(!zcu.transitive_failed_analysis.contains(sema.owner));
+    {
+        Zcu.SemaParallel.lockSide(zcu);
+        defer Zcu.SemaParallel.unlockSide(zcu);
+        try zcu.failed_analysis.putNoClobber(gpa, sema.owner, err_msg);
+        assert(!zcu.transitive_failed_analysis.contains(sema.owner));
+    }
 
     sema.err = err_msg;
     return error.AlreadyReported;
@@ -5007,6 +5011,8 @@ fn zirCompileLog(
 
     const line_data = try zcu.intern_pool.getOrPutString(gpa, io, pt.tid, aw.written(), .no_embedded_nulls);
 
+    Zcu.SemaParallel.lockSide(zcu);
+    defer Zcu.SemaParallel.unlockSide(zcu);
     const line_idx: Zcu.CompileLogLine.Index = if (zcu.free_compile_log_lines.pop()) |idx| idx: {
         zcu.compile_log_lines.items[@backingInt(idx)] = .{
             .next = .none,
@@ -7115,6 +7121,8 @@ fn analyzeCall(
 
     if (zcu.comp.time_report) |*tr| {
         if (!block.isComptime()) {
+            Zcu.SemaParallel.lockSide(zcu);
+            defer Zcu.SemaParallel.unlockSide(zcu);
             tr.stats.n_inline_calls += 1;
         }
     }
@@ -7184,6 +7192,9 @@ fn analyzeCall(
         // since dependencies are not marked on callers. If we want to keep this around (we should
         // check that it's worthwhile first!), each memoized call needs an `AnalUnit`.
         if (zcu.comp.config.incremental) break :m false;
+        // A unit retried in the serial tail must record the references a memoized call made the
+        // first time; a memo hit records none (issue #4).
+        if (zcu.sema.in_serial_tail) break :m false;
         if (!block.isComptime()) break :m false;
         for (args) |a| {
             const val = sema.resolveValue(a).?;
@@ -28961,7 +28972,7 @@ fn coerceExtra(
 
         // Add notes about function return type
         if (opts.is_ret and
-            !zcu.test_functions.contains(zcu.funcInfo(sema.func_index).owner_nav))
+            !Zcu.SemaParallel.isTestFunction(zcu, zcu.funcInfo(sema.func_index).owner_nav))
         {
             const ret_ty_src: LazySrcLoc = .{
                 .baseline = .{
@@ -31095,7 +31106,7 @@ fn ensureMemoizedStateResolved(sema: *Sema, src: LazySrcLoc, stage: InternPool.M
     try sema.declareDependency(.{ .memoized_state = stage });
 
     const reason: Zcu.DependencyReason = .{ .src = src, .type_layout_reason = undefined };
-    if (pt.zcu.analysis_in_progress.contains(unit)) {
+    if (Zcu.SemaParallel.onMyStack(pt, unit)) {
         return sema.failWithDependencyLoop(unit, &reason);
     }
     pt.ensureMemoizedStateUpToDate(stage, &reason) catch |err| switch (err) {
@@ -31130,7 +31141,7 @@ pub fn ensureNavResolved(sema: *Sema, block: *Block, src: LazySrcLoc, nav_index:
 
     const reason: Zcu.DependencyReason = .{ .src = src, .type_layout_reason = undefined };
 
-    if (zcu.analysis_in_progress.contains(anal_unit)) {
+    if (Zcu.SemaParallel.onMyStack(pt, anal_unit)) {
         return sema.failWithDependencyLoop(anal_unit, &reason);
     }
 
@@ -34294,7 +34305,7 @@ fn ensureFuncIesResolved(
 
     const reason: Zcu.DependencyReason = .{ .src = src, .type_layout_reason = undefined };
 
-    if (zcu.analysis_in_progress.contains(.wrap(.{ .func = func_index }))) {
+    if (Zcu.SemaParallel.onMyStack(pt, .wrap(.{ .func = func_index }))) {
         return sema.failWithDependencyLoop(.wrap(.{ .func = func_index }), &reason);
     }
 
@@ -35218,6 +35229,8 @@ pub fn flushExports(sema: *Sema) !void {
     const zcu = sema.pt.zcu;
     const gpa = zcu.gpa;
 
+    Zcu.SemaParallel.lockSide(zcu);
+    defer Zcu.SemaParallel.unlockSide(zcu);
     assert(!zcu.single_exports.contains(sema.owner));
     assert(!zcu.multi_exports.contains(sema.owner));
 
@@ -35610,22 +35623,23 @@ pub fn setTypeName(
             // TODO: that would be possible, by detecting line number changes and renaming
             // types appropriately. However, `@typeName` becomes a problem then. If we remove
             // that builtin from the language, we can consider this.
+            // Atomic: analysis threads may name types at the same time (issue #7).
+            const anon_n = @atomicRmw(u32, &zcu.anon_name_counter, .Add, 1, .monotonic);
             wip.setName(ip, try ip.getOrPutStringFmt(
                 gpa,
                 io,
                 pt.tid,
                 "{f}__{s}_{d}",
-                .{ block.type_name_ctx.fmt(ip), anon_prefix, zcu.anon_name_counter },
+                .{ block.type_name_ctx.fmt(ip), anon_prefix, anon_n },
                 .no_embedded_nulls,
             ), try ip.getOrPutStringFmt(
                 gpa,
                 io,
                 pt.tid,
                 "{f}__{s}_{d}",
-                .{ block.type_fqn_ctx.fmt(ip), anon_prefix, zcu.anon_name_counter },
+                .{ block.type_fqn_ctx.fmt(ip), anon_prefix, anon_n },
                 .no_embedded_nulls,
             ), .none);
-            zcu.anon_name_counter += 1;
         },
         .parent => wip.setName(ip, block.type_name_ctx, block.type_fqn_ctx, sema.owner.unwrap().nav_val.toOptional()),
         .func => {
@@ -35946,7 +35960,8 @@ fn zirOpaqueDecl(
 }
 
 /// Registers an error indicating a dependency loop: we have introduced a dependency on `want` (with
-/// reason `want_reason`) but have learnt that `want` is already in `zcu.analysis_in_progress`.
+/// reason `want_reason`) but have learnt that `want` is already on this thread's stack of units in
+/// progress.
 pub fn failWithDependencyLoop(
     sema: *Sema,
     want: AnalUnit,
@@ -35956,8 +35971,16 @@ pub fn failWithDependencyLoop(
     const zcu = pt.zcu;
     const gpa = zcu.comp.gpa;
 
-    const in_progress_len = zcu.analysis_in_progress.count();
-    var index = zcu.analysis_in_progress.getIndex(want).? + 1;
+    // While analysis threads run, where this thread entered the loop depends on timing, and so
+    // would the error. The units are retried on one thread instead, which reports it (issue #7).
+    if (zcu.sema.active) {
+        Zcu.SemaParallel.markDeferring(pt);
+        return sema.failTransitive(.dependency_loop);
+    }
+
+    const in_progress = Zcu.SemaParallel.inProgress(pt);
+    const in_progress_len = in_progress.count();
+    var index = in_progress.getIndex(want).? + 1;
 
     try zcu.dependency_loops.ensureUnusedCapacity(gpa, 1);
     try zcu.dependency_loop_nodes.ensureUnusedCapacity(gpa, in_progress_len - index + 1);
@@ -35965,13 +35988,13 @@ pub fn failWithDependencyLoop(
     zcu.dependency_loops.putAssumeCapacityNoClobber(want, {});
 
     while (index <= in_progress_len) : (index += 1) {
-        const parent_unit = zcu.analysis_in_progress.keys()[index - 1];
+        const parent_unit = in_progress.keys()[index - 1];
         const unit, const reason = if (index == in_progress_len) .{
             want,
             want_reason,
         } else .{
-            zcu.analysis_in_progress.keys()[index],
-            zcu.analysis_in_progress.values()[index],
+            in_progress.keys()[index],
+            in_progress.values()[index],
         };
 
         zcu.dependency_loop_nodes.putAssumeCapacityNoClobber(parent_unit, .{
@@ -36000,6 +36023,8 @@ pub fn failTransitive(sema: *Sema, reason: Zcu.TransitiveFailureReason) SemaErro
 
     log.debug("transitive failure analyzing '{f}' ({t})", .{ zcu.fmtAnalUnit(unit), reason });
 
+    Zcu.SemaParallel.lockSide(zcu);
+    defer Zcu.SemaParallel.unlockSide(zcu);
     assert(!zcu.failed_analysis.contains(unit));
     try zcu.transitive_failed_analysis.putNoClobber(
         zcu.comp.gpa,

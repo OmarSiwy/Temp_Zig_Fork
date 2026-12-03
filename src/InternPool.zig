@@ -26,6 +26,19 @@ locals: []Local,
 shards: []Shard,
 /// Key is the error name, index is the error tag value. Index 0 has a length-0 string.
 global_error_set: GlobalErrorSet,
+/// `getFuncDeclIes` and `getFuncInstanceIes` each hold up to four shard locks at once, taken in
+/// whatever order the keys hash to. Two analysis threads doing this at the same time can each hold
+/// a shard the other needs. While analysis threads run, these two functions take this mutex first,
+/// so at most one thread holds more than one shard lock (issue #7).
+multi_key_mutex: Io.Mutex = .init,
+/// Threads waiting for a container type another thread is still building (issue #6).
+wip_wait: struct {
+    waiters: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    /// Set by `init`; `finish` and `cancel` have no `Io` parameter.
+    io: ?Io = null,
+} = .{},
 /// Cached number of active bits in a `tid`.
 tid_width: if (single_threaded) u0 else std.math.Log2Int(u32),
 /// Cached shift amount to put a `tid` in the top bits of a 30-bit value.
@@ -2321,7 +2334,11 @@ pub const Key = union(enum) {
 
         /// Returns a pointer that becomes invalid after any additions to the `InternPool`.
         fn zirBodyInstPtr(func: Func, ip: *const InternPool) *TrackedInst.Index {
-            const extra = ip.getLocalShared(func.tid).extra.acquire();
+            // For a generic instance, `zir_body_inst_extra_index` points into the generic
+            // function's storage, which belongs to the thread that created the generic function.
+            // That is not necessarily the thread that created the instance (issue #7).
+            const owner_tid = if (func.generic_owner == .none) func.tid else func.generic_owner.unwrap(ip).tid;
+            const extra = ip.getLocalShared(owner_tid).extra.acquire();
             return @ptrCast(&extra.view().items(.@"0")[func.zir_body_inst_extra_index]);
         }
 
@@ -6297,6 +6314,7 @@ pub fn init(ip: *InternPool, gpa: Allocator, io: Io, available_threads: usize) !
     errdefer ip.deinit(gpa, io);
     assert(ip.locals.len == 0 and ip.shards.len == 0);
     assert(available_threads > 0 and available_threads <= std.math.maxInt(u8));
+    ip.wip_wait.io = io;
 
     const used_threads = if (single_threaded) 1 else @max(available_threads, 2);
     ip.locals = try gpa.alloc(Local, used_threads);
@@ -7284,6 +7302,8 @@ pub fn get(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, key: 
                 new_key.ptr_type.flags.size = .many;
                 const ptr_type_index = try ip.get(gpa, io, tid, new_key);
                 gop = try ip.getOrPutKey(gpa, io, tid, key);
+                // Another analysis thread may have added `key` while the slot was released (#7).
+                if (gop == .existing) return gop.existing;
 
                 try items.ensureUnusedCapacity(1);
                 items.appendAssumeCapacity(.{
@@ -7525,6 +7545,8 @@ pub fn get(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, key: 
                         .storage = .{ .u64 = base_index.index },
                     } });
                     gop = try ip.getOrPutKey(gpa, io, tid, key);
+                    // Another analysis thread may have added `key` while the slot was released (#7).
+                    if (gop == .existing) return gop.existing;
                     try items.ensureUnusedCapacity(1);
                     items.appendAssumeCapacity(.{
                         .tag = switch (ptr.base_addr) {
@@ -7914,6 +7936,8 @@ pub fn get(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, key: 
                             .storage = .{ .u64 = bytes.at(0, ip) },
                         } });
                         gop = try ip.getOrPutKey(gpa, io, tid, key);
+                        // Another analysis thread may have added `key` while the slot was released (#7).
+                        if (gop == .existing) return gop.existing;
                         try items.ensureUnusedCapacity(1);
                         break :elem elem;
                     },
@@ -8048,12 +8072,23 @@ pub fn getDeclaredStructType(
         bitpack_backing_mode: BackingTypeMode,
     },
 ) Allocator.Error!WipContainerType.Result {
-    var gop = try ip.getOrPutKey(gpa, io, tid, .{ .struct_type = .{ .declared = .{
-        .zir_index = ini.zir_index,
-        .captures = .{ .external = ini.captures },
-    } } });
+    var gop = while (true) {
+        var g = try ip.getOrPutKey(gpa, io, tid, .{ .struct_type = .{ .declared = .{
+            .zir_index = ini.zir_index,
+            .captures = .{ .external = ini.captures },
+        } } });
+        if (g == .existing) {
+            const existing = g.existing;
+            g.deinit();
+            // Another analysis thread may still be building this type (issue #6).
+            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
+            continue; // its builder gave up; look it up again
+        }
+        break g;
+    };
     defer gop.deinit();
-    if (gop == .existing) return .{ .existing = gop.existing };
+    wip_depth += 1;
+    errdefer wip_depth -= 1;
 
     const local = ip.getLocal(tid);
     const items = local.getMutableItems(gpa, io);
@@ -8082,7 +8117,7 @@ pub fn getDeclaredStructType(
                 .name = undefined, // set by `finish`
                 .fqn = undefined, // set by `finish`
                 .name_nav = undefined, // set by `finish`
-                .namespace = undefined, // set by `finish`
+                .namespace = building_namespace, // set by `finish`; other threads wait until then
                 .backing_int_type = .none,
                 .fields_len = ini.fields_len,
                 .field_name_map = field_name_map,
@@ -8132,7 +8167,7 @@ pub fn getDeclaredStructType(
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
-        .namespace = undefined, // set by `finish`
+        .namespace = building_namespace, // set by `finish`; other threads wait until then
         .fields_len = ini.fields_len,
         .field_name_map = field_name_map,
         .size = 0,
@@ -8196,12 +8231,23 @@ pub fn getReifiedStructType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Pe
     /// Explicitly specified backing int type. `.none` if not bit-packed or if backing type is inferred.
     bitpack_backing_int_type: Index,
 }) Allocator.Error!WipContainerType.Result {
-    var gop = try ip.getOrPutKey(gpa, io, tid, .{ .struct_type = .{ .reified = .{
-        .zir_index = ini.zir_index,
-        .type_hash = ini.type_hash,
-    } } });
+    var gop = while (true) {
+        var g = try ip.getOrPutKey(gpa, io, tid, .{ .struct_type = .{ .reified = .{
+            .zir_index = ini.zir_index,
+            .type_hash = ini.type_hash,
+        } } });
+        if (g == .existing) {
+            const existing = g.existing;
+            g.deinit();
+            // Another analysis thread may still be building this type (issue #6).
+            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
+            continue; // its builder gave up; look it up again
+        }
+        break g;
+    };
     defer gop.deinit();
-    if (gop == .existing) return .{ .existing = gop.existing };
+    wip_depth += 1;
+    errdefer wip_depth -= 1;
 
     const local = ip.getLocal(tid);
     const items = local.getMutableItems(gpa, io);
@@ -8230,7 +8276,7 @@ pub fn getReifiedStructType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Pe
                 .name = undefined, // set by `finish`
                 .fqn = undefined, // set by `finish`
                 .name_nav = undefined, // set by `finish`
-                .namespace = undefined, // set by `finish`
+                .namespace = building_namespace, // set by `finish`; other threads wait until then
                 .backing_int_type = ini.bitpack_backing_int_type,
                 .fields_len = ini.fields_len,
                 .field_name_map = field_name_map,
@@ -8285,7 +8331,7 @@ pub fn getReifiedStructType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Pe
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
-        .namespace = undefined, // set by `finish`
+        .namespace = building_namespace, // set by `finish`; other threads wait until then
         .fields_len = ini.fields_len,
         .field_name_map = field_name_map,
         .size = 0,
@@ -8376,12 +8422,23 @@ pub fn getDeclaredUnionType(
         bitpack_backing_mode: BackingTypeMode,
     },
 ) Allocator.Error!WipContainerType.Result {
-    var gop = try ip.getOrPutKey(gpa, io, tid, .{ .union_type = .{ .declared = .{
-        .zir_index = ini.zir_index,
-        .captures = .{ .external = ini.captures },
-    } } });
+    var gop = while (true) {
+        var g = try ip.getOrPutKey(gpa, io, tid, .{ .union_type = .{ .declared = .{
+            .zir_index = ini.zir_index,
+            .captures = .{ .external = ini.captures },
+        } } });
+        if (g == .existing) {
+            const existing = g.existing;
+            g.deinit();
+            // Another analysis thread may still be building this type (issue #6).
+            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
+            continue; // its builder gave up; look it up again
+        }
+        break g;
+    };
     defer gop.deinit();
-    if (gop == .existing) return .{ .existing = gop.existing };
+    wip_depth += 1;
+    errdefer wip_depth -= 1;
 
     const local = ip.getLocal(tid);
     const items = local.getMutableItems(gpa, io);
@@ -8405,7 +8462,7 @@ pub fn getDeclaredUnionType(
                 .name = undefined, // set by `finish`
                 .fqn = undefined, // set by `finish`
                 .name_nav = undefined, // set by `finish`
-                .namespace = undefined, // set by `finish`
+                .namespace = building_namespace, // set by `finish`; other threads wait until then
                 .backing_int_type = .none,
                 .enum_tag_type = .none,
                 .fields_len = ini.fields_len,
@@ -8446,7 +8503,7 @@ pub fn getDeclaredUnionType(
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
-        .namespace = undefined, // set by `finish`
+        .namespace = building_namespace, // set by `finish`; other threads wait until then
         .enum_tag_type = .none,
         .fields_len = ini.fields_len,
         .size = 0,
@@ -8502,12 +8559,23 @@ pub fn getReifiedUnionType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Per
     /// Explicitly specified backing int type. `.none` if not bit-packed or if backing type is inferred.
     bitpack_backing_int_type: Index,
 }) Allocator.Error!WipContainerType.Result {
-    var gop = try ip.getOrPutKey(gpa, io, tid, .{ .union_type = .{ .reified = .{
-        .zir_index = ini.zir_index,
-        .type_hash = ini.type_hash,
-    } } });
+    var gop = while (true) {
+        var g = try ip.getOrPutKey(gpa, io, tid, .{ .union_type = .{ .reified = .{
+            .zir_index = ini.zir_index,
+            .type_hash = ini.type_hash,
+        } } });
+        if (g == .existing) {
+            const existing = g.existing;
+            g.deinit();
+            // Another analysis thread may still be building this type (issue #6).
+            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
+            continue; // its builder gave up; look it up again
+        }
+        break g;
+    };
     defer gop.deinit();
-    if (gop == .existing) return .{ .existing = gop.existing };
+    wip_depth += 1;
+    errdefer wip_depth -= 1;
 
     const local = ip.getLocal(tid);
     const items = local.getMutableItems(gpa, io);
@@ -8532,7 +8600,7 @@ pub fn getReifiedUnionType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Per
                 .name = undefined, // set by `finish`
                 .fqn = undefined, // set by `finish`
                 .name_nav = undefined, // set by `finish`
-                .namespace = undefined, // set by `finish`
+                .namespace = building_namespace, // set by `finish`; other threads wait until then
                 .backing_int_type = ini.bitpack_backing_int_type,
                 .enum_tag_type = .none,
                 .fields_len = ini.fields_len,
@@ -8576,7 +8644,7 @@ pub fn getReifiedUnionType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Per
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
-        .namespace = undefined, // set by `finish`
+        .namespace = building_namespace, // set by `finish`; other threads wait until then
         .enum_tag_type = ini.enum_tag_type,
         .fields_len = ini.fields_len,
         .size = 0,
@@ -8649,12 +8717,23 @@ pub fn getDeclaredEnumType(
         int_tag_mode: BackingTypeMode,
     },
 ) Allocator.Error!WipContainerType.Result {
-    var gop = try ip.getOrPutKey(gpa, io, tid, .{ .enum_type = .{ .declared = .{
-        .zir_index = ini.zir_index,
-        .captures = .{ .external = ini.captures },
-    } } });
+    var gop = while (true) {
+        var g = try ip.getOrPutKey(gpa, io, tid, .{ .enum_type = .{ .declared = .{
+            .zir_index = ini.zir_index,
+            .captures = .{ .external = ini.captures },
+        } } });
+        if (g == .existing) {
+            const existing = g.existing;
+            g.deinit();
+            // Another analysis thread may still be building this type (issue #6).
+            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
+            continue; // its builder gave up; look it up again
+        }
+        break g;
+    };
     defer gop.deinit();
-    if (gop == .existing) return .{ .existing = gop.existing };
+    wip_depth += 1;
+    errdefer wip_depth -= 1;
 
     const local = ip.getLocal(tid);
     const items = local.getMutableItems(gpa, io);
@@ -8689,7 +8768,7 @@ pub fn getDeclaredEnumType(
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
-        .namespace = undefined, // set by `finish`
+        .namespace = building_namespace, // set by `finish`; other threads wait until then
         .int_tag_type = .none,
         .fields_len = ini.fields_len,
         .field_name_map = field_name_map,
@@ -8726,12 +8805,23 @@ pub fn getReifiedEnumType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerT
     /// Explicitly specified int tag type, or `.none` if the int tag type is inferred.
     int_tag_type: Index,
 }) Allocator.Error!WipContainerType.Result {
-    var gop = try ip.getOrPutKey(gpa, io, tid, .{ .enum_type = .{ .reified = .{
-        .zir_index = ini.zir_index,
-        .type_hash = ini.type_hash,
-    } } });
+    var gop = while (true) {
+        var g = try ip.getOrPutKey(gpa, io, tid, .{ .enum_type = .{ .reified = .{
+            .zir_index = ini.zir_index,
+            .type_hash = ini.type_hash,
+        } } });
+        if (g == .existing) {
+            const existing = g.existing;
+            g.deinit();
+            // Another analysis thread may still be building this type (issue #6).
+            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
+            continue; // its builder gave up; look it up again
+        }
+        break g;
+    };
     defer gop.deinit();
-    if (gop == .existing) return .{ .existing = gop.existing };
+    wip_depth += 1;
+    errdefer wip_depth -= 1;
 
     const local = ip.getLocal(tid);
     const items = local.getMutableItems(gpa, io);
@@ -8766,7 +8856,7 @@ pub fn getReifiedEnumType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerT
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
-        .namespace = undefined, // set by `finish`
+        .namespace = building_namespace, // set by `finish`; other threads wait until then
         .int_tag_type = ini.int_tag_type,
         .fields_len = ini.fields_len,
         .field_name_map = field_name_map,
@@ -8833,9 +8923,20 @@ pub fn getGeneratedEnumTagType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu
     int_tag_mode: BackingTypeMode,
     fields_len: u32,
 }) Allocator.Error!WipContainerType.Result {
-    var gop = try ip.getOrPutKey(gpa, io, tid, .{ .enum_type = .{ .generated_union_tag = ini.union_type } });
+    var gop = while (true) {
+        var g = try ip.getOrPutKey(gpa, io, tid, .{ .enum_type = .{ .generated_union_tag = ini.union_type } });
+        if (g == .existing) {
+            const existing = g.existing;
+            g.deinit();
+            // Another analysis thread may still be building this type (issue #6).
+            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
+            continue; // its builder gave up; look it up again
+        }
+        break g;
+    };
     defer gop.deinit();
-    if (gop == .existing) return .{ .existing = gop.existing };
+    wip_depth += 1;
+    errdefer wip_depth -= 1;
 
     const local = ip.getLocal(tid);
     const items = local.getMutableItems(gpa, io);
@@ -8867,7 +8968,7 @@ pub fn getGeneratedEnumTagType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
-        .namespace = undefined, // set by `finish`
+        .namespace = building_namespace, // set by `finish`; other threads wait until then
         .int_tag_type = .none,
         .fields_len = ini.fields_len,
         .field_name_map = field_name_map,
@@ -8902,12 +9003,23 @@ pub fn getDeclaredOpaqueType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.P
     zir_index: TrackedInst.Index,
     captures: []const CaptureValue,
 }) Allocator.Error!WipContainerType.Result {
-    var gop = try ip.getOrPutKey(gpa, io, tid, .{ .opaque_type = .{ .declared = .{
-        .zir_index = ini.zir_index,
-        .captures = .{ .external = ini.captures },
-    } } });
+    var gop = while (true) {
+        var g = try ip.getOrPutKey(gpa, io, tid, .{ .opaque_type = .{ .declared = .{
+            .zir_index = ini.zir_index,
+            .captures = .{ .external = ini.captures },
+        } } });
+        if (g == .existing) {
+            const existing = g.existing;
+            g.deinit();
+            // Another analysis thread may still be building this type (issue #6).
+            if (ip.waitTypeFinished(io, existing)) return .{ .existing = existing };
+            continue; // its builder gave up; look it up again
+        }
+        break g;
+    };
     defer gop.deinit();
-    if (gop == .existing) return .{ .existing = gop.existing };
+    wip_depth += 1;
+    errdefer wip_depth -= 1;
 
     const local = ip.getLocal(tid);
     const items = local.getMutableItems(gpa, io);
@@ -8921,7 +9033,7 @@ pub fn getDeclaredOpaqueType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.P
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
-        .namespace = undefined, // set by `finish`
+        .namespace = building_namespace, // set by `finish`; other threads wait until then
     });
     extra.appendSliceAssumeCapacity(.{@ptrCast(ini.captures)});
     items.appendAssumeCapacity(.{
@@ -8941,6 +9053,68 @@ pub fn getDeclaredOpaqueType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.P
         .field_aligns = undefined,
         .field_is_comptime_bits = undefined,
     } };
+}
+
+/// Marks a container type that has been published but is still being built (issue #6).
+const building_namespace: NamespaceIndex = @fromBackingInt(std.math.maxInt(u32));
+
+/// Number of container types this thread has published but not finished or cancelled. A thread
+/// with `wip_depth > 0` must not block waiting for another thread (rule W1, issue #6).
+pub threadlocal var wip_depth: u32 = 0;
+
+/// Set while parallel semantic analysis runs (`Zcu.SemaParallel.runWorkers`).
+pub var parallel_active: bool = false;
+
+/// Whether the container type `index` is complete: `true` if finished, `false` if its builder
+/// cancelled it, `null` if it is still being built.
+fn typeFinished(ip: *const InternPool, index: Index) ?bool {
+    const unwrapped = index.unwrap(ip);
+    const item = unwrapped.getItem(ip);
+    const namespace_field: u32 = switch (item.tag) {
+        .removed => return false,
+        .type_struct => std.meta.fieldIndex(Tag.TypeStruct, "namespace").?,
+        .type_struct_bitpack_auto,
+        .type_struct_bitpack_explicit,
+        .type_struct_bitpack_auto_defaults,
+        .type_struct_bitpack_explicit_defaults,
+        => std.meta.fieldIndex(Tag.TypeStructPacked, "namespace").?,
+        .type_union => std.meta.fieldIndex(Tag.TypeUnion, "namespace").?,
+        .type_union_bitpack_auto,
+        .type_union_bitpack_explicit,
+        => std.meta.fieldIndex(Tag.TypeUnionPacked, "namespace").?,
+        .type_enum_auto,
+        .type_enum_explicit,
+        .type_enum_nonexhaustive,
+        => std.meta.fieldIndex(Tag.TypeEnum, "namespace").?,
+        .type_opaque => std.meta.fieldIndex(Tag.TypeOpaque, "namespace").?,
+        else => return true,
+    };
+    const extra_items = unwrapped.getExtra(ip).view().items(.@"0");
+    const word = @atomicLoad(u32, &extra_items[item.data + namespace_field], .seq_cst);
+    return if (word == @backingInt(building_namespace)) null else true;
+}
+
+/// Returns once the container type `index` is complete. Returns `false` if its builder cancelled
+/// it; the caller then looks the type up again and may become its builder.
+pub fn waitTypeFinished(ip: *InternPool, io: Io, index: Index) bool {
+    if (ip.typeFinished(index)) |finished| return finished;
+    assert(wip_depth == 0); // rule W1: a builder never waits for another builder
+    _ = ip.wip_wait.waiters.fetchAdd(1, .seq_cst);
+    defer _ = ip.wip_wait.waiters.fetchSub(1, .seq_cst);
+    ip.wip_wait.mutex.lockUncancelable(io);
+    defer ip.wip_wait.mutex.unlock(io);
+    while (true) { // ends when the builder calls `finish` or `cancel`, both of which wake us
+        if (ip.typeFinished(index)) |finished| return finished;
+        ip.wip_wait.cond.waitUncancelable(io, &ip.wip_wait.mutex);
+    }
+}
+
+fn wakeTypeWaiters(ip: *InternPool) void {
+    if (ip.wip_wait.waiters.load(.seq_cst) == 0) return;
+    const io = ip.wip_wait.io orelse return;
+    ip.wip_wait.mutex.lockUncancelable(io);
+    defer ip.wip_wait.mutex.unlock(io);
+    ip.wip_wait.cond.broadcast(io);
 }
 
 pub const WipContainerType = struct {
@@ -8985,13 +9159,21 @@ pub const WipContainerType = struct {
         const extra = ip.getLocalShared(wip.tid).extra.acquire();
         const extra_items = extra.view().items(.@"0");
 
-        extra_items[wip.namespace_index] = @backingInt(namespace);
+        assert(namespace != building_namespace);
+        // Publishes the type to threads waiting in `waitTypeFinished`. `.seq_cst` because the
+        // waiter increments `wip_wait.waiters` and then loads this word; with weaker orderings
+        // both sides could miss the other's store and the waiter would sleep forever.
+        @atomicStore(u32, &extra_items[wip.namespace_index], @backingInt(namespace), .seq_cst);
+        wip_depth -= 1;
+        ip.wakeTypeWaiters();
 
         return wip.index;
     }
 
     pub fn cancel(wip: WipContainerType, ip: *InternPool, tid: Zcu.PerThread.Id) void {
         ip.remove(tid, wip.index);
+        wip_depth -= 1;
+        ip.wakeTypeWaiters();
     }
 
     pub const Result = union(enum) {
@@ -9343,6 +9525,9 @@ pub fn getFuncDeclIes(
     tid: Zcu.PerThread.Id,
     key: GetFuncDeclIesKey,
 ) Allocator.Error!Index {
+    // Holds up to four shard locks at once; see `multi_key_mutex`.
+    if (parallel_active) ip.multi_key_mutex.lockUncancelable(io);
+    defer if (parallel_active) ip.multi_key_mutex.unlock(io);
     // Validate input parameters.
     assert(key.bare_return_type != .none);
     for (key.param_types) |param_type| assert(param_type != .none);
@@ -9640,6 +9825,9 @@ fn getFuncInstanceIes(
     tid: Zcu.PerThread.Id,
     arg: GetFuncInstanceKey,
 ) Allocator.Error!Index {
+    // Holds up to four shard locks at once; see `multi_key_mutex`.
+    if (parallel_active) ip.multi_key_mutex.lockUncancelable(io);
+    defer if (parallel_active) ip.multi_key_mutex.unlock(io);
     // Validate input parameters.
     assert(arg.inferred_error_set);
     assert(arg.bare_return_type != .none);
@@ -9802,10 +9990,11 @@ fn finishFuncInstance(
     const fn_namespace = fn_owner_nav.analysis.?.namespace;
 
     // TODO: improve this name
+    // Atomic: analysis threads may create instances at the same time.
+    const anon_n = @atomicRmw(u32, anon_name_counter, .Add, 1, .monotonic);
     const nav_name = try ip.getOrPutStringFmt(gpa, io, tid, "{f}__func_{d}", .{
-        fn_owner_nav.name.fmt(ip), anon_name_counter.*,
+        fn_owner_nav.name.fmt(ip), anon_n,
     }, .no_embedded_nulls);
-    anon_name_counter.* += 1;
     const nav_fqn = try ip.namespacePtr(fn_namespace).internFullyQualifiedName(ip, gpa, io, tid, nav_name);
     const nav_index = try ip.createNav(gpa, io, tid, nav_name, nav_fqn, .{
         .type = ip.typeOf(func_index),
@@ -9870,7 +10059,9 @@ fn addMap(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, cap: u
 pub fn remove(ip: *InternPool, tid: Zcu.PerThread.Id, index: Index) void {
     const unwrapped_index = index.unwrap(ip);
 
-    if (unwrapped_index.tid == tid) {
+    // While analysis threads run, another thread may hold `index` from a lookup of a type that is
+    // being built, so the slot must not be reused (issue #6).
+    if (unwrapped_index.tid == tid and !parallel_active) {
         const items_len = &ip.getLocal(unwrapped_index.tid).mutate.items.len;
         if (unwrapped_index.index == items_len.* - 1) {
             // Happy case - we can just drop the item without affecting any other indices.

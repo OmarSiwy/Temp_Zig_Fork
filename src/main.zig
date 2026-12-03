@@ -539,6 +539,8 @@ const compile_usage =
     \\  -h, --help                Print this help and exit
     \\  --color [auto|off|on]     Enable or disable colored error messages
     \\  -j<N>                     Limit concurrent jobs (default is to use all CPU cores)
+    \\  --sema-threads=<N>        Analyze on up to N threads (default 1). Results can differ
+    \\                            from one thread only as listed in doc/parallel-sema.md
     \\  -fincremental             Enable incremental compilation
     \\  -fno-incremental          Disable incremental compilation
     \\  -femit-bin[=path]         (default) Output machine code
@@ -800,6 +802,10 @@ const compile_usage =
     \\  --debug-rt[=mode]            Build compiler runtime libraries with [mode] optimization
     \\                               (debug if [=mode] is omitted)
     \\  --debug-incremental          Enable incremental compilation debug features
+    \\  --debug-sema-order=[order]   Pick ready analysis units in [order]: default, reverse,
+    \\                               or shuffle:<seed>. Results must not depend on it
+    \\  --debug-defer-every=[n]      Retry every n-th analysis unit on one thread at the end
+    \\  --debug-sema-stats           Print per-kind analysis counters after each update
     \\
 ;
 
@@ -925,6 +931,7 @@ fn buildOutputType(
     var listen: Listen = .none;
     var debug_compile_errors = false;
     var debug_incremental = false;
+    var sema_config: Zcu.SemaParallel.Config = .{};
     var verbose_cc = (native_os != .wasi or builtin.link_libc) and
         EnvVar.ZIG_VERBOSE_CC.isSet(environ_map);
     var verbose_link = (native_os != .wasi or builtin.link_libc) and
@@ -1223,6 +1230,21 @@ fn buildOutputType(
                         color = stringToEnum(Color, next_arg) orelse {
                             fatal("expected [auto|on|off] after --color, found {q}", .{next_arg});
                         };
+                    } else if (mem.cutPrefix(u8, arg, "--sema-threads=")) |str| {
+                        sema_config.threads = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
+                            fatal("unable to parse --sema-threads {q}: {t}", .{ str, err });
+                        };
+                        if (sema_config.threads < 1) fatal("--sema-threads must be at least 1", .{});
+                    } else if (mem.cutPrefix(u8, arg, "--debug-sema-order=")) |str| {
+                        sema_config.order = Zcu.SemaParallel.Order.parse(str) orelse {
+                            fatal("expected default, reverse or shuffle:<seed> after --debug-sema-order=, found {q}", .{str});
+                        };
+                    } else if (mem.cutPrefix(u8, arg, "--debug-defer-every=")) |str| {
+                        sema_config.defer_every = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
+                            fatal("unable to parse --debug-defer-every {q}: {t}", .{ str, err });
+                        };
+                    } else if (mem.eql(u8, arg, "--debug-sema-stats")) {
+                        sema_config.stats = true;
                     } else if (mem.cutPrefix(u8, arg, "-j")) |str| {
                         const num = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
                             fatal("unable to parse jobs count {q}: {t}", .{ str, err });
@@ -3746,6 +3768,7 @@ fn buildOutputType(
         .subsystem = subsystem,
         .debug_compile_errors = debug_compile_errors,
         .debug_incremental = debug_incremental,
+        .sema_config = sema_config,
         .enable_link_snapshots = enable_link_snapshots,
         .install_name = install_name,
         .entitlements = if (entitlements) |p| .initCwd(p) else null,

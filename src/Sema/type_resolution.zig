@@ -113,7 +113,7 @@ fn ensureLayoutResolvedInner(sema: *Sema, ty: Type, orig_ty: Type, reason: *cons
         .struct_type, .union_type, .enum_type => {
             try sema.declareDependency(.{ .type_layout = ty.toIntern() });
             try sema.addReferenceEntry(null, reason.src, .wrap(.{ .type_layout = ty.toIntern() }));
-            if (zcu.analysis_in_progress.contains(.wrap(.{ .type_layout = ty.toIntern() }))) {
+            if (Zcu.SemaParallel.onMyStack(pt, .wrap(.{ .type_layout = ty.toIntern() }))) {
                 return sema.failWithDependencyLoop(.wrap(.{ .type_layout = ty.toIntern() }), reason);
             }
             pt.ensureTypeLayoutUpToDate(ty, reason) catch |err| switch (err) {
@@ -165,7 +165,7 @@ pub fn ensureStructDefaultsResolved(sema: *Sema, ty: Type, src: LazySrcLoc) Sema
 
     const reason: Zcu.DependencyReason = .{ .src = src, .type_layout_reason = undefined };
 
-    if (zcu.analysis_in_progress.contains(.wrap(.{ .struct_defaults = ty.toIntern() }))) {
+    if (Zcu.SemaParallel.onMyStack(pt, .wrap(.{ .struct_defaults = ty.toIntern() }))) {
         return sema.failWithDependencyLoop(.wrap(.{ .struct_defaults = ty.toIntern() }), &reason);
     }
 
@@ -635,7 +635,7 @@ pub fn resolveStructDefaults(sema: *Sema, struct_ty: Type) CompileError!void {
     try sema.declareDependency(.{ .type_layout = struct_ty.toIntern() });
     struct_ty.assertHasLayout(zcu);
     const layout_unit: InternPool.AnalUnit = .wrap(.{ .type_layout = struct_ty.toIntern() });
-    if (zcu.failed_analysis.contains(layout_unit) or zcu.transitive_failed_analysis.contains(layout_unit)) {
+    if (Zcu.SemaParallel.unitFailed(zcu, layout_unit)) {
         return sema.failTransitive(.{ .failed_unit = layout_unit });
     }
 
