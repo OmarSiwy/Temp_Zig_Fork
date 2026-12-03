@@ -1233,6 +1233,13 @@ const Local = struct {
                     var new_list: ListSelf = .{ .bytes = @ptrCast(buf[bytes_offset..].ptr) };
                     new_list.header().* = .{ .capacity = capacity };
                     const len = mutable.mutate.len;
+                    // Other threads write existing elements in place while holding this mutex
+                    // (`resolveNav`, `setWantNavAnalysis`, the `Func` setters). The copy must be
+                    // under the same lock as the release, or a write that lands in the old
+                    // buffer after its element was copied is lost (issue #7: seen as a `null`
+                    // `Nav.resolved` right after `resolveNav`).
+                    mutable.mutate.mutex.lockUncancelable(io);
+                    defer mutable.mutate.mutex.unlock(io);
                     // this cold, quickly predictable, condition enables
                     // the `MultiArrayList` optimization in `view`
                     if (len > 0) {
@@ -1240,8 +1247,6 @@ const Local = struct {
                         const new_slice = new_list.view().slice();
                         inline for (fields) |field| @memcpy(new_slice.items(field)[0..len], old_slice.items(field)[0..len]);
                     }
-                    mutable.mutate.mutex.lockUncancelable(io);
-                    defer mutable.mutate.mutex.unlock(io);
                     mutable.list.release(new_list);
                 }
 
@@ -11524,8 +11529,8 @@ pub fn resolveNav(
     const unwrapped = nav.unwrap(ip);
 
     const local = ip.getLocal(unwrapped.tid);
-    local.mutate.extra.mutex.lockUncancelable(io);
-    defer local.mutate.extra.mutex.unlock(io);
+    local.mutate.navs.mutex.lockUncancelable(io);
+    defer local.mutate.navs.mutex.unlock(io);
 
     const navs = local.shared.navs.view();
 
@@ -13225,8 +13230,8 @@ pub fn setWantNavAnalysis(ip: *InternPool, io: Io, nav_index: Nav.Index) bool {
     const unwrapped = nav_index.unwrap(ip);
 
     const local = ip.getLocal(unwrapped.tid);
-    local.mutate.extra.mutex.lockUncancelable(io);
-    defer local.mutate.extra.mutex.unlock(io);
+    local.mutate.navs.mutex.lockUncancelable(io);
+    defer local.mutate.navs.mutex.unlock(io);
 
     const navs = local.shared.navs.view();
 
