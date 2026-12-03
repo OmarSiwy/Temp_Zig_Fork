@@ -40,8 +40,17 @@ pub const Config = struct {
     reproducible: ?bool = null,
 };
 
-/// Output paths that can put their output into a fixed order at flush (#12). The new ELF and
-/// Mach-O linkers and the LLVM path are listed in HANDOFF.md as remaining work.
+/// Output paths that can put their output into a fixed order at flush (#12). The new Mach-O linker
+/// and the LLVM path are listed in HANDOFF.md as remaining work.
+///
+/// `.elf` is off, although `Elf2.canonicalize` and `Elf2.sortSymtab` exist. These tables still
+/// follow arrival order:
+/// * `.dynsym`, `.dynstr`, `.hash`, `.gnu.version*`, `.plt`, `.got.plt`, `.rela.plt`, `.rela.dyn`
+/// * relocation sections and symbols of relocatables and archives
+/// * section indices and `.shstrtab`, for sections which a `linksection` creates
+/// * everything in debug info except the order of functions and globals
+/// * link inputs, when several C objects finish compiling in a different order
+/// So only a static, stripped, non-PIE executable without C sources can be byte-identical.
 pub fn reproducibleSupported(ofmt: std.Target.ObjectFormat) bool {
     return ofmt == .c;
 }

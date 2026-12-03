@@ -231,10 +231,13 @@ on any other format is a fatal error that names the issue.
 Steps:
 
 1. Fix 5.2 (the AIR difference). Without it no backend reaches L3.
-2. **New ELF linker** (`src/link/Elf2.zig`): the issue lists the steps. Write
-   `MappedFile.permuteChildren` with its fuzz twin, then `sortSectionNodes`, `sortSymtab`, the
-   string table, PLT order and `Dwarf.canonicalize`. Then add `.elf` to
-   `reproducibleSupported`.
+2. **New ELF linker** (`src/link/Elf2.zig`): written but never compiled or run, and off in
+   `reproducibleSupported`. `canonicalize` runs before addresses are assigned: it trims leaf
+   nodes, sorts the GOT and the children of every node (`MappedFile.permuteChildren`), packs the
+   file (`MappedFile.compact`) and reassigns segment addresses. `sortSymtab` rewrites `.symtab`
+   and `.strtab` after the last `idle`. To try it, return true for `.elf` in
+   `reproducibleSupported` and link a static, stripped executable. The comment on that function
+   lists the tables which still follow arrival order.
 3. **P7 linker names**: `__anon_<index>` (`Elf2.zig:8657`) and `__lazy_<kind>_<index>`
    (`:5789`) become `Identity.ofValue` hex. Same in the other linkers.
 4. **LLVM**: sort functions and globals by key in `Object.flush` before writing bitcode, and
