@@ -1969,6 +1969,29 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
         // Upstream has no such option, so leave the hash alone unless it is used.
         if (options.llvm_parts > 1) cache.hash.add(options.llvm_parts);
         if (options.llvm_split) |split| cache.hash.add(split);
+        // The same for the analysis options that change what is written: with several threads or
+        // another order, made-up names carry a hash instead of a counter, which `@typeName` shows,
+        // and `-freproducible` sorts the output. A `zig test` with `ZIG_SEMA_THREADS` set would
+        // otherwise be answered from the cache of a run without it, and analyze nothing.
+        {
+            const sema_config = options.sema_config;
+            if (sema_config.threads > 1 or sema_config.order != .default or
+                sema_config.defer_every != 0 or sema_config.reproducible != null or
+                sema_config.name_hash_seed != 0)
+            {
+                const order_seed: u64 = switch (sema_config.order) {
+                    .shuffle => |seed| seed,
+                    .default, .reverse => 0,
+                };
+                cache.hash.addBytes("sema");
+                cache.hash.add(sema_config.threads);
+                cache.hash.add(std.meta.activeTag(sema_config.order));
+                cache.hash.add(order_seed);
+                cache.hash.add(sema_config.defer_every);
+                cache.hash.addOptional(sema_config.reproducible);
+                cache.hash.add(sema_config.name_hash_seed);
+            }
+        }
         // The actual emit paths don't matter. They're only user-specified if we aren't using the
         // cache! However, it does matter whether the files are emitted at all.
         cache.hash.add(options.emit_bin != .no);
