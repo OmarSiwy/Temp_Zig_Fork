@@ -46,6 +46,10 @@ archive: ?Archive,
 nodes: std.MultiArrayList(Node),
 /// Does not contain an item for `SHN_UNDEF`.
 shdrs: std.ArrayList(Section),
+/// The number of section headers that `initHeaders` created, the null one included. Their indices
+/// depend on the configuration only. Sections with greater indices were created when something first
+/// asked for them, so their indices follow arrival order until `sortShdrs`.
+fixed_shnum: u32 = 0,
 phdrs: []MappedFile.Node.Index.Optional,
 shndx: struct {
     got: Section.Index,
@@ -7628,6 +7632,7 @@ fn initHeaders(
     assert(elf.nodes.len == expected_nodes_len);
     assert(elf.shdrs.items.len == shnum - 1); // -1 to exclude SHN_UNDEF
     assert(elf.merge_sections.count() == expected_merge_sections_len);
+    elf.fixed_shnum = shnum;
 
     for (1..shnum) |shndx_raw| { // start at 1 to exclude SHN_UNDEF
         const shndx: Section.Index = @fromBackingInt(@intCast(shndx_raw));
@@ -12580,8 +12585,12 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         inline else => |ehdr| elf.targetStore(&ehdr.entry, @intCast(entry_addr)),
     }
 
-    // Symbol indices in memory no longer match the file after this, so it must come last.
-    if (reproducible) try elf.sortSymtab(arena);
+    // Symbol and section indices in memory no longer match the file after this, so it must come
+    // last.
+    if (reproducible) {
+        try elf.sortSymtab(arena);
+        try elf.sortShdrs(arena);
+    }
 
     try elf.mf.flush();
 
@@ -12598,7 +12607,8 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
 /// are assigned. The caller must call `sortSymtab` after the last `idle`.
 ///
 /// Covered: the order of sections, input sections, and declarations, the sizes of nodes, the GOT,
-/// and segment addresses. `Zcu.SemaParallel.reproducibleSupported` says what is not covered.
+/// and segment addresses. `sortShdrs` covers the headers and names of sections which a
+/// `linksection` creates. `Zcu.SemaParallel.reproducibleSupported` says what is not covered.
 fn canonicalize(elf: *Elf, arena: std.mem.Allocator, zcu: *Zcu) Error!void {
     // Relocatables and archives are not covered (their relocation sections follow arrival order).
     if (elf.archive != null or elf.ehdrType() == .REL) return;
@@ -12731,15 +12741,17 @@ fn nodeSortKey(elf: *const Elf, zcu: *Zcu, ni: MappedFile.Node.Index) Error!Node
     const ip = &zcu.intern_pool;
     const node = elf.getNode(ni);
     const nav_index: InternPool.Nav.Index = switch (node) {
-        // These tables are filled before any declaration arrives, or (for sections which a
-        // `linksection` creates) are listed as not covered.
+        // These tables are filled before any declaration arrives.
         .segment => |phndx| return .{ .rank = .segment, .key = .{
             .bytes = "",
             .identity = phndx,
             .index = @backingInt(ni),
         } },
+        // The sections of `initHeaders` come first, in the order of their indices. A section created
+        // later (by a `linksection`, a link input or an init array) follows, by its name, which no
+        // other section has. `sortShdrs` gives its header the same place.
         .well_known_section, .custom_section => |shndx| return .{ .rank = .section, .key = .{
-            .bytes = "",
+            .bytes = if (@backingInt(shndx) < elf.fixed_shnum) "" else shndx.name(elf).slice(elf),
             .identity = @backingInt(shndx),
             .index = @backingInt(ni),
         } },
@@ -13025,6 +13037,119 @@ fn sortSymtab(elf: *Elf, arena: std.mem.Allocator) Error!void {
         const old_shndxs = try arena.dupe(u32, shndxs);
         for (shndxs, keys) |*shndx, key| shndx.* = old_shndxs[key.index];
     }
+}
+
+/// Puts the headers of the sections created after `initHeaders` into the order of their names, and
+/// rebuilds `.shstrtab` in the order of the headers. Those sections exist because a `linksection`, a
+/// link input or an init array asked for them, so their indices, and the offsets of all names after
+/// theirs, followed arrival order (issue #12). `nodeSortKey` orders their contents the same way.
+///
+/// Like `sortSymtab`, this edits the finished bytes and updates nothing in memory, so nothing may
+/// look at sections afterwards.
+///
+/// A section index is stored in `st_shndx` of `.symtab` and `.dynsym`, in `.symtab_shndx`, in
+/// `sh_link`, in `sh_info` of a section with `SHF_INFO_LINK`, and in `e_shstrndx`. All but
+/// `.symtab_shndx` are rewritten here, although only `st_shndx` is known to name a section that
+/// moves. `.symtab_shndx` exists only with more sections than `st_shndx` can name, and then nothing
+/// is sorted.
+fn sortShdrs(elf: *Elf, arena: std.mem.Allocator) Error!void {
+    if (elf.archive != null or elf.ehdrType() == .REL) return;
+
+    const shnum: u32 = @intCast(1 + elf.shdrs.items.len);
+    const fixed = elf.fixed_shnum;
+    assert(fixed >= 1);
+    assert(fixed <= shnum);
+    if (shnum - fixed < 2) return; // nothing that could be in another order
+    if (shnum > std.elf.SHN_LORESERVE) return;
+    assert(elf.shndx.symtab_shndx == .UNDEF);
+
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    // The names point into `.shstrtab`, which is rewritten below.
+    const names = try arena.alloc([]const u8, shnum);
+    names[0] = "";
+    for (names[1..], 1..) |*name, shndx_raw| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(shndx_raw));
+        name.* = try arena.dupe(u8, shndx.name(elf).slice(elf));
+    }
+
+    // `old_of[new]` and `new_of[old]`.
+    const old_of = try arena.alloc(u32, shnum);
+    for (old_of, 0..) |*old, new| old.* = @intCast(new);
+    std.mem.sort(u32, old_of[fixed..], @as([]const []const u8, names), struct {
+        fn lessThan(ctx: []const []const u8, a: u32, b: u32) bool {
+            return std.mem.lessThan(u8, ctx[a], ctx[b]);
+        }
+    }.lessThan);
+    const new_of = try arena.alloc(u32, shnum);
+    for (old_of, 0..) |old, new| new_of[old] = @intCast(new);
+
+    // `.shstrtab` holds each name once, so the new one fits in the old one.
+    const shstrtab = Section.Merge.Index.shstrtab.ptr(elf).node.slice(&elf.mf);
+    var name_offsets: std.array_hash_map.String(u32) = .empty;
+    try name_offsets.ensureTotalCapacity(arena, shnum);
+    @memset(shstrtab, 0);
+    var shstrtab_end: usize = 1; // offset 0 is the empty string
+
+    switch (elf.identClass()) {
+        .NONE, _ => unreachable,
+        inline else => |class| {
+            const Shdr = class.ElfN().Shdr;
+            const shdrs: []Shdr = @ptrCast(@alignCast(
+                elf.ni.shdr.slice(&elf.mf)[0 .. @sizeOf(Shdr) * @as(usize, shnum)],
+            ));
+            const old_shdrs = try arena.dupe(Shdr, shdrs);
+            for (shdrs, old_of) |*shdr, old| {
+                shdr.* = old_shdrs[old];
+                const link_shndx = elf.targetLoad(&shdr.link);
+                if (link_shndx < shnum) elf.targetStore(&shdr.link, new_of[link_shndx]);
+                const info_shndx = elf.targetLoad(&shdr.info);
+                if (elf.targetLoad(&shdr.flags).shf.INFO_LINK and info_shndx < shnum) {
+                    elf.targetStore(&shdr.info, new_of[info_shndx]);
+                }
+
+                const name = names[old];
+                if (name.len == 0) {
+                    elf.targetStore(&shdr.name, 0);
+                    continue;
+                }
+                const offset_gop = name_offsets.getOrPutAssumeCapacity(name);
+                if (!offset_gop.found_existing) {
+                    offset_gop.value_ptr.* = @intCast(shstrtab_end);
+                    @memcpy(shstrtab[shstrtab_end..][0..name.len], name);
+                    shstrtab_end += name.len + 1;
+                }
+                elf.targetStore(&shdr.name, offset_gop.value_ptr.*);
+            }
+
+            const Sym = class.ElfN().Sym;
+            const symtab_size: usize = @intCast(Section.Index.symtab.size(elf));
+            const syms: []Sym = @ptrCast(@alignCast(
+                Section.Index.symtab.node(elf).slice(&elf.mf)[0..symtab_size],
+            ));
+            for (syms) |*sym| {
+                const old = elf.targetLoad(&sym.shndx);
+                if (old >= fixed and old < shnum) elf.targetStore(&sym.shndx, @intCast(new_of[old]));
+            }
+            if (elf.shndx.dynsym != .UNDEF) {
+                const dynsym_size: usize = @intCast(elf.shndx.dynsym.size(elf));
+                const dynsyms: []Sym = @ptrCast(@alignCast(
+                    elf.shndx.dynsym.node(elf).slice(&elf.mf)[0..dynsym_size],
+                ));
+                for (dynsyms) |*sym| {
+                    const old = elf.targetLoad(&sym.shndx);
+                    if (old >= fixed and old < shnum) elf.targetStore(&sym.shndx, @intCast(new_of[old]));
+                }
+            }
+
+            const ehdr = @field(elf.ehdrPtr(), @tagName(class));
+            const shstrndx = elf.targetLoad(&ehdr.shstrndx);
+            if (shstrndx < shnum) elf.targetStore(&ehdr.shstrndx, @intCast(new_of[shstrndx]));
+        },
+    }
+    assert(shstrtab_end <= shstrtab.len);
+    Section.Index.shstrtab.setSize(elf, shstrtab_end);
 }
 
 pub fn idle(elf: *Elf) link.Error!bool {

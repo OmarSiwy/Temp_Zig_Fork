@@ -39,5 +39,8 @@ run llvm_parts "$root/test/llvm_parts/run.sh" "$zig"
 # LTO modes and -fllvm-split (issue #9).
 run lto "$root/test/lto/run.sh" "$zig" $ref
 
+# The new ELF linker: the TLS fix, and reproducible output (issue #12).
+run elf_repro "$root/test/elf_repro/run.sh" "$zig"
+
 if [ "$status" -eq 0 ]; then rm -rf "$logs"; else echo "logs are in $logs" >&2; fi
 exit $status
