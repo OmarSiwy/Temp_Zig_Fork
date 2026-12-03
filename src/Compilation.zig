@@ -2650,7 +2650,9 @@ pub fn clearMiscFailures(comp: *Compilation) void {
 ///   (made external and hidden by the split) never leave the output;
 /// - no LTO (the output is bitcode), no `-femit-asm` (one assembly file);
 /// - not ReleaseSmall, whose size passes work best on one module;
-/// - no module-level assembly, which can define state later blocks depend on.
+/// - no module-level assembly, which can define state later blocks depend on;
+/// - no coverage instrumentation, whose tables are kept alive by `llvm.used`. `SplitModule` leaves
+///   that list in one part, so the linker could drop the tables of the others.
 pub fn llvmPartCount(comp: *const Compilation, zcu: *const Zcu) u32 {
     if (comp.llvm_parts <= 1) return 1;
     if (comp.config.lto != .none) return 1;
@@ -2662,6 +2664,7 @@ pub fn llvmPartCount(comp: *const Compilation, zcu: *const Zcu) u32 {
     }
     if (comp.emit_asm != null) return 1;
     if (zcu.global_assembly.count() != 0) return 1;
+    if (comp.config.any_fuzz or comp.config.san_cov_trace_pc_guard) return 1;
     return @min(comp.llvm_parts, max_llvm_parts);
 }
 
