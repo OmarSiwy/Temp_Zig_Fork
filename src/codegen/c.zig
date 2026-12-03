@@ -8114,6 +8114,9 @@ pub const IdSuffix = struct {
         try w.print("{x:0>16}", .{switch (s.what) {
             .value => |v| Zcu.Identity.ofValueUncached(s.zcu, v),
             .nav => |n| Zcu.Identity.ofNavUncached(s.zcu, n),
+        } catch |err| switch (err) {
+            // Callers print into memory, and turn this back into `error.OutOfMemory`.
+            error.OutOfMemory => return error.WriteFailed,
         }});
     }
 };

@@ -42,23 +42,37 @@ done
 # Symbol names (issue #8), from the self-hosted ELF linker: same set for every order.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# $1: name of the example. The rest are options.
 symbols() {
+    src=$1
+    shift
     "$zig" build-obj -target x86_64-linux -fno-llvm -fno-lld -fnew-linker --zig-lib-dir "$lib" \
-        -femit-bin="$tmp/symbols.o" "$@" "$dir/symbols.zig" || { echo "build failed: $*"; return; }
+        -femit-bin="$tmp/symbols.o" "$@" "$dir/$src.zig" || { echo "build failed: $*"; return; }
     nm "$tmp/symbols.o" | sed -E 's/^[0-9a-f]* *//' | sort
 }
-symbols --debug-sema-order=shuffle:1 >"$tmp/want"
-for kind in __anon_ __lazy_; do
-    grep -Eq "${kind}([a-z_]+_)?[0-9a-f]{16}\$" "$tmp/want" || { echo "FAIL symbols: no hashed $kind name"; fail=1; }
-done
-symbols_ok=1
 check_symbols() {
     symbols "$@" >"$tmp/got"
-    if ! diff "$tmp/want" "$tmp/got"; then echo "FAIL symbols: $* differs"; fail=1; symbols_ok=0; fi
+    if ! cmp -s "$tmp/want" "$tmp/got"; then
+        echo "FAIL symbols: $* differs"; fail=1; symbols_ok=0
+        diff "$tmp/want" "$tmp/got" | head -20
+    fi
 }
-for s in $(seq 2 16); do check_symbols --debug-sema-order=shuffle:$s; done
-for r in $(seq 1 6); do check_symbols -j4 --sema-threads=4; done
-if [ "$symbols_ok" -eq 1 ]; then echo "ok   symbol names"; fi
+# $1: name of the example. The rest are kinds of names that must have a hash.
+compare_symbols() {
+    example=$1
+    shift
+    symbols_ok=1
+    symbols "$example" --debug-sema-order=shuffle:1 >"$tmp/want"
+    for kind in "$@"; do
+        grep -Eq "${kind}([a-z_]+_)?[0-9a-f]{16}\$" "$tmp/want" ||
+            { echo "FAIL symbols: no hashed $kind name in $example"; fail=1; symbols_ok=0; }
+    done
+    for s in $(seq 2 16); do check_symbols "$example" --debug-sema-order=shuffle:$s; done
+    for r in $(seq 1 6); do check_symbols "$example" -j4 --sema-threads=4; done
+    if [ "$symbols_ok" -eq 1 ]; then echo "ok   symbol names of $example"; fi
+}
+compare_symbols symbols __anon_ __lazy_
+compare_symbols deep_list __anon_ byValue__func_ byType__func_
 
 # Reified types are found by a hash (issue #8). If two of them collide, a Debug compiler must panic
 # instead of making them one type. Without the collision each program must compile.
