@@ -542,8 +542,8 @@ const compile_usage =
     \\  -j<N>                     Limit concurrent jobs (default is to use all CPU cores)
     \\  --sema-threads=<N>        Analyze on up to N threads (default 1). Results can differ
     \\                            from one thread only as listed in doc/parallel-sema.md
-    \\  --name-hash-seed=<N>      With --sema-threads above 1, change the hashes in names made up
-    \\                            by the compiler, to resolve a reported name clash
+    \\  --name-hash-seed=<N>      With --sema-threads or -fllvm-parts above 1, change the hashes in
+    \\                            names made up by the compiler, to resolve a name clash
     \\  -fincremental             Enable incremental compilation
     \\  -fllvm-parts=<N>          With LLVM, build N modules in parallel, and generate machine
     \\                            code in parallel. Release modes still optimize the program as
