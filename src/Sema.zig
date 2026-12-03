@@ -12984,7 +12984,12 @@ fn zirEmbedFile(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     };
     try sema.declareDependency(.{ .embed_file = ef_idx });
 
-    const result = ef_idx.get(zcu);
+    // A copy, made under the lock: `embedFile` on another analysis thread may move the table.
+    const result = result: {
+        Zcu.SemaParallel.lockSide(zcu);
+        defer Zcu.SemaParallel.unlockSide(zcu);
+        break :result ef_idx.get(zcu).*;
+    };
     if (result.val == .none) {
         return sema.fail(block, operand_src, "failed opening {q}: {t}", .{ name, result.err.? });
     }
