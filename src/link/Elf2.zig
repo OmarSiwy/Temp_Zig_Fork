@@ -12700,11 +12700,8 @@ fn trimLeafNodes(elf: *Elf) Error!void {
             inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().size(elf),
             .eh_frame_fde, .debug_frame_fde => |fi| fi.ptr(&elf.dwarf).fde_size,
             .merge_section => |msi| msi.ptr(elf).free_list.items[0],
-            .custom_section => |shndx| if (shndx == .symtab)
+            .custom_section => |shndx| if (shndx == .symtab or shndx == elf.shndx.got)
                 shndx.size(elf)
-            else if (shndx == elf.shndx.got)
-                // Not `shndx.size(elf)`, which counts a TLSGD pair as one entry.
-                elf.got.count() * elf.targetPtrSize()
             else
                 continue,
             .shdr => switch (elf.identClass()) {
