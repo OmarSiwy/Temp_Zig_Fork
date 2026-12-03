@@ -2360,10 +2360,15 @@ pub const Key = union(enum) {
         }
 
         pub fn branchQuotaUnordered(func: Func, ip: *const InternPool) u32 {
+            // Only instances have a quota. For other functions the index is 0, which is the first word
+            // of the creating thread's `extra`: a small constant on the main thread, anything on others.
+            if (func.branch_quota_extra_index == 0) return 0;
             return @atomicLoad(u32, func.branchQuotaPtr(ip), .unordered);
         }
 
+        /// Asserts that `func` is a generic function instance.
         pub fn maxBranchQuota(func: Func, ip: *InternPool, io: Io, new_branch_quota: u32) void {
+            assert(func.generic_owner != .none);
             const extra_mutex = &ip.getLocal(func.tid).mutate.extra.mutex;
             extra_mutex.lockUncancelable(io);
             defer extra_mutex.unlock(io);
