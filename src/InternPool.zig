@@ -6315,6 +6315,9 @@ pub const MemoizedCall = struct {
     branch_quota: u32,
 };
 
+/// Minimum number of intern-pool hash shards when threads are possible (issue #11).
+pub const min_shards = 64;
+
 pub fn init(ip: *InternPool, gpa: Allocator, io: Io, available_threads: usize) !void {
     errdefer ip.deinit(gpa, io);
     assert(ip.locals.len == 0 and ip.shards.len == 0);
@@ -6361,7 +6364,9 @@ pub fn init(ip: *InternPool, gpa: Allocator, io: Io, available_threads: usize) !
     ip.tid_shift_30 = if (single_threaded) 0 else 30 - ip.tid_width;
     ip.tid_shift_31 = if (single_threaded) 0 else 31 - ip.tid_width;
     ip.tid_shift_32 = if (single_threaded) 0 else ip.tid_shift_31 +| 1;
-    ip.shards = try gpa.alloc(Shard, @as(usize, 1) << ip.tid_width);
+    // Shards only partition the hash maps; the index encoding does not depend on their count.
+    // At least 64, so that N analysis threads rarely meet on one shard lock (issue #11, change 4).
+    ip.shards = try gpa.alloc(Shard, if (single_threaded) 1 else @max(@as(usize, 1) << ip.tid_width, min_shards));
     @memset(ip.shards, .{
         .shared = .{
             .map = .empty,

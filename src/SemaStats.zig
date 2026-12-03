@@ -31,6 +31,12 @@ wip_waits: u64 = 0,
 idle_ns: u64 = 0,
 /// Codegen tasks that ran on the analysis thread because the pool was full.
 inline_codegen: u64 = 0,
+/// `beginUnit` calls answered by the lock-free done bit (issue #11, change 1).
+done_fast: u64 = 0,
+/// Time spent waiting to acquire each shared lock (issue #11). Only counted with
+/// `--debug-sema-stats`, so the clock reads cost nothing otherwise.
+graph_lock_ns: u64 = 0,
+side_lock_ns: u64 = 0,
 
 comptime {
     assert(kind_count == 7);

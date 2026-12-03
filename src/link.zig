@@ -394,6 +394,25 @@ pub const Diags = struct {
     }
 };
 
+/// Order of output-carrying tables under `-freproducible` (issue #12): fully qualified name,
+/// then the P7 content identity, which breaks ties between equal names.
+pub const SortKey = struct {
+    /// Fully qualified name, or a P7 name such as "__anon_" ++ 16 hex digits.
+    bytes: []const u8,
+    /// P7 identity hash (`Zcu.Identity`).
+    identity: u64,
+    /// What the key belongs to: an index into the caller's own table.
+    index: u32,
+
+    pub fn lessThan(_: void, a: SortKey, b: SortKey) bool {
+        return switch (std.mem.order(u8, a.bytes, b.bytes)) {
+            .lt => true,
+            .gt => false,
+            .eq => a.identity < b.identity,
+        };
+    }
+};
+
 pub const File = struct {
     tag: Tag,
 

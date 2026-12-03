@@ -32,38 +32,55 @@ const SemaParallel = Zcu.SemaParallel;
 const max_depth = 128;
 
 const Ctx = struct {
-    pt: Zcu.PerThread,
+    zcu: *Zcu,
+    /// The thread whose cache is used, or `null` to compute without a cache (and without
+    /// allocating), for callers that only have a `*const Zcu`, such as type-name printers.
+    tid: ?Zcu.PerThread.Id,
     depth: u32,
 
     fn ip(c: Ctx) *InternPool {
-        return &c.pt.zcu.intern_pool;
+        return &c.zcu.intern_pool;
+    }
+
+    fn deeper(c: Ctx) Ctx {
+        return .{ .zcu = c.zcu, .tid = c.tid, .depth = c.depth + 1 };
     }
 };
 
 /// Identity of any interned value or type.
 pub fn ofValue(pt: Zcu.PerThread, index: Index) Allocator.Error!u64 {
-    return valueIdentity(.{ .pt = pt, .depth = 0 }, index);
+    return valueIdentity(.{ .zcu = pt.zcu, .tid = pt.tid, .depth = 0 }, index);
+}
+
+/// Like `ofValue`, without a cache. Never allocates. For printers that have no `PerThread`.
+pub fn ofValueUncached(zcu: *const Zcu, index: Index) u64 {
+    return valueIdentity(.{ .zcu = @constCast(zcu), .tid = null, .depth = 0 }, index) catch unreachable;
+}
+
+/// Like `ofNav`, without a cache. Never allocates.
+pub fn ofNavUncached(zcu: *const Zcu, nav: InternPool.Nav.Index) u64 {
+    return navIdentity(.{ .zcu = @constCast(zcu), .tid = null, .depth = 0 }, nav) catch unreachable;
 }
 
 /// Identity of a declaration.
 pub fn ofNav(pt: Zcu.PerThread, nav: InternPool.Nav.Index) Allocator.Error!u64 {
-    return navIdentity(.{ .pt = pt, .depth = 0 }, nav);
+    return navIdentity(.{ .zcu = pt.zcu, .tid = pt.tid, .depth = 0 }, nav);
 }
 
 /// Hashes `value` into `h` the way identities are built: indices become identities, strings
 /// become bytes. Sema uses it for `type_hash` of reified types.
 pub fn hashInto(pt: Zcu.PerThread, h: *Wyhash, value: anytype) Allocator.Error!void {
-    return hashAny(.{ .pt = pt, .depth = 0 }, h, value);
+    return hashAny(.{ .zcu = pt.zcu, .tid = pt.tid, .depth = 0 }, h, value);
 }
 
 fn valueIdentity(c: Ctx, index: Index) Allocator.Error!u64 {
     if (index == .none) return 0x6e6f6e65; // "none"
     if (c.depth >= max_depth) return 0x64656570; // "deep"
-    const cache = &SemaParallel.thread(c.pt.zcu, c.pt.tid).identities;
-    if (cache.get(index)) |id| return id;
+    const cache = if (c.tid) |tid| &SemaParallel.thread(c.zcu, tid).identities else null;
+    if (cache) |m| if (m.get(index)) |id| return id;
 
     const ip = c.ip();
-    const inner: Ctx = .{ .pt = c.pt, .depth = c.depth + 1 };
+    const inner = c.deeper();
     var h: Wyhash = .init(0);
     const key = ip.indexToKey(index);
     hashU64(&h, @backingInt(std.meta.activeTag(key)));
@@ -101,7 +118,7 @@ fn valueIdentity(c: Ctx, index: Index) Allocator.Error!u64 {
         inline else => |payload| try hashAny(inner, &h, payload),
     }
     const id = h.final();
-    try cache.put(c.pt.zcu.gpa, index, id);
+    if (cache) |m| try m.put(c.zcu.gpa, index, id);
     return id;
 }
 
@@ -123,8 +140,8 @@ fn navIdentity(c: Ctx, nav_index: InternPool.Nav.Index) Allocator.Error!u64 {
     const nav = ip.getNav(nav_index);
     var h: Wyhash = .init(0x6e6176); // "nav"
     if (nav.analysis) |a| {
-        const owner_type = c.pt.zcu.namespacePtr(a.namespace).owner_type;
-        hashU64(&h, try valueIdentity(.{ .pt = c.pt, .depth = c.depth + 1 }, owner_type));
+        const owner_type = c.zcu.namespacePtr(a.namespace).owner_type;
+        hashU64(&h, try valueIdentity(c.deeper(), owner_type));
         h.update(nav.name.toSlice(ip));
     } else {
         h.update(nav.fqn.toSlice(ip));
@@ -133,7 +150,7 @@ fn navIdentity(c: Ctx, nav_index: InternPool.Nav.Index) Allocator.Error!u64 {
 }
 
 fn trackedInstIdentity(c: Ctx, tracked: InternPool.TrackedInst.Index) u64 {
-    const zcu = c.pt.zcu;
+    const zcu = c.zcu;
     var h: Wyhash = .init(0x7a6972); // "zir"
     const full = tracked.resolveFull(c.ip()) orelse return h.final();
     const path = zcu.fileByIndex(full.file).path;
@@ -159,7 +176,7 @@ fn hashAny(c: Ctx, h: *Wyhash, value: anytype) Allocator.Error!void {
         InternPool.TrackedInst.Index => return hashU64(h, trackedInstIdentity(c, value)),
         InternPool.NullTerminatedString => return h.update(value.toSlice(ip)),
         InternPool.OptionalNullTerminatedString => return if (value.toSlice(ip)) |s| h.update(s) else hashU64(h, 0),
-        InternPool.NamespaceIndex => return hashU64(h, try valueIdentity(c, c.pt.zcu.namespacePtr(value).owner_type)),
+        InternPool.NamespaceIndex => return hashU64(h, try valueIdentity(c, c.zcu.namespacePtr(value).owner_type)),
         InternPool.CaptureValue => return switch (value.unwrap()) {
             .@"comptime" => |i| hashU64(h, try valueIdentity(c, i)),
             .runtime => |i| hashU64(h, ~try valueIdentity(c, i)),

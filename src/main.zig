@@ -542,6 +542,9 @@ const compile_usage =
     \\  --sema-threads=<N>        Analyze on up to N threads (default 1). Results can differ
     \\                            from one thread only as listed in doc/parallel-sema.md
     \\  -fincremental             Enable incremental compilation
+    \\  -freproducible            With --sema-threads above 1, sort output so that every run
+    \\                            writes the same bytes (default where supported)
+    \\  -fno-reproducible         Keep output in arrival order
     \\  -fno-incremental          Disable incremental compilation
     \\  -femit-bin[=path]         (default) Output machine code
     \\  -fno-emit-bin             Do not output machine code
@@ -806,6 +809,8 @@ const compile_usage =
     \\                               or shuffle:<seed>. Results must not depend on it
     \\  --debug-defer-every=[n]      Retry every n-th analysis unit on one thread at the end
     \\  --debug-sema-stats           Print per-kind analysis counters after each update
+    \\  --debug-parallel-update-min=[n]  Use analysis threads on a later incremental update
+    \\                               only if at least n units are outdated (default 256)
     \\
 ;
 
@@ -932,6 +937,15 @@ fn buildOutputType(
     var debug_compile_errors = false;
     var debug_incremental = false;
     var sema_config: Zcu.SemaParallel.Config = .{};
+    // Lets test harnesses run every compilation with threads without changing their command
+    // lines. The flags below override it.
+    if (environ_map.get("ZIG_SEMA_THREADS")) |str| {
+        sema_config.threads = std.fmt.parseUnsigned(u32, str, 10) catch 1;
+        if (sema_config.threads < 1) sema_config.threads = 1;
+    }
+    if (environ_map.get("ZIG_SEMA_PARALLEL_UPDATE_MIN")) |str| {
+        sema_config.parallel_update_min = std.fmt.parseUnsigned(u32, str, 10) catch 256;
+    }
     var verbose_cc = (native_os != .wasi or builtin.link_libc) and
         EnvVar.ZIG_VERBOSE_CC.isSet(environ_map);
     var verbose_link = (native_os != .wasi or builtin.link_libc) and
@@ -1245,6 +1259,10 @@ fn buildOutputType(
                         };
                     } else if (mem.eql(u8, arg, "--debug-sema-stats")) {
                         sema_config.stats = true;
+                    } else if (mem.cutPrefix(u8, arg, "--debug-parallel-update-min=")) |str| {
+                        sema_config.parallel_update_min = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
+                            fatal("unable to parse --debug-parallel-update-min {q}: {t}", .{ str, err });
+                        };
                     } else if (mem.cutPrefix(u8, arg, "-j")) |str| {
                         const num = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
                             fatal("unable to parse jobs count {q}: {t}", .{ str, err });
@@ -1493,6 +1511,10 @@ fn buildOutputType(
                         } else {
                             warn("Zig was compiled without debug extensions. --debug-incremental has no effect.", .{});
                         }
+                    } else if (mem.eql(u8, arg, "-freproducible")) {
+                        sema_config.reproducible = true;
+                    } else if (mem.eql(u8, arg, "-fno-reproducible")) {
+                        sema_config.reproducible = false;
                     } else if (mem.eql(u8, arg, "-fincremental")) {
                         dev.check(.incremental);
                         create_module.opts.incremental = true;
@@ -3553,7 +3575,12 @@ fn buildOutputType(
     };
 
     const thread_limit = @min(
-        @max(n_jobs orelse (std.Thread.getCpuCount() catch 1), 1),
+        // With `ZIG_SEMA_THREADS` and no `-j`, allow at least one id per analysis thread plus
+        // the linker's, so that test harnesses actually exercise the workers (#10).
+        @max(n_jobs orelse cpus: {
+            const cpus = std.Thread.getCpuCount() catch 1;
+            break :cpus if (sema_config.threads > 1) @max(cpus, sema_config.threads + 1) else cpus;
+        }, 1),
         std.math.maxInt(Zcu.PerThread.IdBacking),
     );
     try setThreadLimit(arena, thread_limit);
@@ -3646,6 +3673,13 @@ fn buildOutputType(
     };
 
     const incremental = create_module.resolved_options.incremental;
+    if (sema_config.reproducible == true and sema_config.threads > 1) {
+        if (!Zcu.SemaParallel.reproducibleSupported(target.ofmt)) {
+            fatal("-freproducible with --sema-threads above 1 is not implemented for -ofmt={t} yet; " ++
+                "only -ofmt=c sorts its output (issue #12)", .{target.ofmt});
+        }
+        if (incremental) fatal("-freproducible cannot be combined with -fincremental (issue #12)", .{});
+    }
     if (debug_incremental and !incremental) {
         fatal("--debug-incremental requires -fincremental", .{});
     }

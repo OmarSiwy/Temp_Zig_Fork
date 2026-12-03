@@ -442,8 +442,11 @@ fn semaWorkerCount(pt: Zcu.PerThread) u32 {
     if (build_options.io_mode != .threaded) return 1;
     // Deferral re-runs units with `resetUnit`, which needs incremental support compiled in.
     if (!dev.env.supports(.incremental)) return 1;
-    // Later incremental updates invalidate and walk dependencies while units run (#10).
-    if (comp.config.incremental) return 1;
+    // Later incremental updates (#10): the dependency graph is only changed under the graph and
+    // side locks, so workers are safe. They start only when enough units are outdated to pay for
+    // waking them; the first update (generation 0) always qualifies.
+    if (comp.config.incremental and zcu.generation > 0 and
+        zcu.outdated.count() < zcu.sema.config.parallel_update_min) return 1;
     // Link tasks must run on the linker's own thread, not on the analysis threads.
     if (zcu.llvm_object != null) return 1;
     if (!zcu.backendSupportsFeature(.separate_thread)) return 1;
@@ -4573,7 +4576,15 @@ pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace
     const ip = &zcu.intern_pool;
     const namespace = zcu.namespacePtr(namespace_index);
 
-    if (namespace.generation == zcu.generation) return;
+    // Several threads can find the same outdated namespace; one scans, the others wait (#10).
+    if (@atomicLoad(u32, &namespace.generation, .acquire) == zcu.generation) return;
+    const old_generation = namespace.generation;
+    switch (Zcu.SemaParallel.beginScan(zcu, &namespace.generation)) {
+        .up_to_date => return,
+        .mine => {},
+    }
+    var new_generation = old_generation;
+    defer Zcu.SemaParallel.endScan(zcu, &namespace.generation, new_generation);
 
     const Container = enum { @"struct", @"union", @"enum", @"opaque" };
     const container: Container, const full_key = switch (ip.indexToKey(namespace.owner_type)) {
@@ -4587,7 +4598,7 @@ pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace
     const key = switch (full_key) {
         .reified, .generated_union_tag => {
             // Namespace always empty, so up-to-date.
-            namespace.generation = zcu.generation;
+            new_generation = zcu.generation;
             return;
         },
         .declared => |d| d,
@@ -4607,7 +4618,7 @@ pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace
     };
 
     try pt.scanNamespace(namespace_index, decls);
-    namespace.generation = zcu.generation;
+    new_generation = zcu.generation;
 }
 
 pub fn uavValue(pt: Zcu.PerThread, val: Value) Zcu.SemaError!Value {

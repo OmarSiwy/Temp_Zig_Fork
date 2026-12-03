@@ -32,7 +32,19 @@ pub const Config = struct {
     defer_every: u32 = 0,
     /// Print `SemaStats` after each update.
     stats: bool = false,
+    /// Later incremental updates use workers only when at least this many units are outdated
+    /// after the ZIR diff (#10). Waking workers costs more than re-analyzing a few units.
+    parallel_update_min: u32 = 256,
+    /// `-freproducible` / `-fno-reproducible` (#12). `null` means: on when the output path
+    /// supports it, analysis uses N > 1 threads, and the build is not incremental.
+    reproducible: ?bool = null,
 };
+
+/// Output paths that can put their output into a fixed order at flush (#12). The new ELF and
+/// Mach-O linkers and the LLVM path are listed in HANDOFF.md as remaining work.
+pub fn reproducibleSupported(ofmt: std.Target.ObjectFormat) bool {
+    return ofmt == .c;
+}
 
 pub const Order = union(enum) {
     default,
@@ -87,6 +99,61 @@ pub const Thread = struct {
     }
 };
 
+/// One bit per unit: "finished successfully during this update" (issue #11, change 1). Read with
+/// one acquire load and no lock, so `beginUnit` on a finished unit never touches `claim_mutex`.
+/// Set as the last step of `endUnit`, after the claim entry, and never cleared while workers run.
+/// The claim table stays the source of truth; Debug builds check both agree.
+pub const DoneBits = struct {
+    /// Per unit kind, indexed by the top 16 bits of the unit id (which hold the thread id).
+    /// Each segment covers 2^16 ids; segments are installed once with a compare-and-swap and
+    /// never move, so a reader needs no lock.
+    kinds: [kind_count]?*[seg_count]std.atomic.Value(?*Segment) = @splat(null),
+
+    const kind_count = @typeInfo(AnalUnit.Kind).@"enum".field_names.len;
+    const seg_count = 1 << 16;
+    const Segment = [(1 << 16) / 64]std.atomic.Value(u64);
+
+    fn init(d: *DoneBits, gpa: Allocator) Allocator.Error!void {
+        for (&d.kinds) |*k| {
+            const table = try gpa.create([seg_count]std.atomic.Value(?*Segment));
+            @memset(table, .init(null));
+            k.* = table;
+        }
+    }
+
+    fn deinit(d: *DoneBits, gpa: Allocator) void {
+        for (&d.kinds) |*k| {
+            const table = k.* orelse continue;
+            for (table) |*slot| if (slot.raw) |seg| gpa.destroy(seg);
+            gpa.destroy(table);
+            k.* = null;
+        }
+    }
+
+    pub fn isDone(d: *const DoneBits, unit: AnalUnit) bool {
+        const table = d.kinds[@backingInt(unit.kind)] orelse return false;
+        const seg = table[unit.id >> 16].load(.acquire) orelse return false;
+        const bit: u6 = @truncate(unit.id);
+        return seg[(unit.id & 0xffff) / 64].load(.acquire) & (@as(u64, 1) << bit) != 0;
+    }
+
+    pub fn setDone(d: *DoneBits, gpa: Allocator, unit: AnalUnit) Allocator.Error!void {
+        const table = d.kinds[@backingInt(unit.kind)].?;
+        const slot = &table[unit.id >> 16];
+        const seg = slot.load(.acquire) orelse seg: {
+            const fresh = try gpa.create(Segment);
+            @memset(fresh, .init(0));
+            if (slot.cmpxchgStrong(null, fresh, .acq_rel, .acquire)) |winner| {
+                gpa.destroy(fresh); // another thread installed it first
+                break :seg winner.?;
+            }
+            break :seg fresh;
+        };
+        const bit: u6 = @truncate(unit.id);
+        _ = seg[(unit.id & 0xffff) / 64].fetchOr(@as(u64, 1) << bit, .release);
+    }
+};
+
 pub const QuotaEdge = struct { caller: InternPool.Index, callee: InternPool.Index };
 
 pub const ClaimState = enum(u8) {
@@ -116,6 +183,13 @@ pub const State = struct {
     order_independent: bool = false,
     /// True while the serial tail re-runs deferred units.
     in_serial_tail: bool = false,
+    /// Namespace re-scans on later incremental updates happen once (#10): a thread that finds a
+    /// namespace being scanned waits here. Scans never wait for units (rule W1).
+    scan_mutex: Io.Mutex = .init,
+    scan_cond: Io.Condition = .init,
+    reproducible_resolved: bool = false,
+    /// Lock-free "finished" bits, valid while workers run (#11).
+    done_bits: DoneBits = .{},
     rng: std.Random.DefaultPrng = .init(0),
 
     /// Guards `claims`, `deferred`, `in_flight`, `done`, and `Zcu.outdated`,
@@ -150,12 +224,18 @@ pub const State = struct {
         s.order_independent = config.threads > 1 or config.order != .default;
     }
 
+    /// Whether output tables are sorted at flush (#12). Set by `init`.
+    pub fn reproducible(s: *const State) bool {
+        return s.reproducible_resolved;
+    }
+
     pub fn deinit(s: *State, gpa: Allocator) void {
         for (s.threads) |*t| t.deinit(gpa);
         gpa.free(s.threads);
         s.threads = &.{};
         s.claims.deinit(gpa);
         s.deferred.deinit(gpa);
+        s.done_bits.deinit(gpa);
     }
 };
 
@@ -176,13 +256,23 @@ pub fn thread(zcu: *Zcu, tid: Zcu.PerThread.Id) *Thread {
 // Locks used from other files. Each is a no-op unless worker threads are running.
 
 pub fn lockSide(zcu: *Zcu) void {
-    if (zcu.sema.active) zcu.sema.side_mutex.lockUncancelable(zcu.comp.io);
+    if (!zcu.sema.active) return;
+    const io = zcu.comp.io;
+    if (!zcu.sema.config.stats) return zcu.sema.side_mutex.lockUncancelable(io);
+    const start: Io.Timestamp = .now(io, .awake);
+    zcu.sema.side_mutex.lockUncancelable(io);
+    thread(zcu, current_tid).stats.side_lock_ns += nsSince(io, start);
 }
 pub fn unlockSide(zcu: *Zcu) void {
     if (zcu.sema.active) zcu.sema.side_mutex.unlock(zcu.comp.io);
 }
 pub fn lockGraph(zcu: *Zcu) void {
-    if (zcu.sema.active) zcu.sema.claim_mutex.lockUncancelable(zcu.comp.io);
+    if (!zcu.sema.active) return;
+    const io = zcu.comp.io;
+    if (!zcu.sema.config.stats) return zcu.sema.claim_mutex.lockUncancelable(io);
+    const start: Io.Timestamp = .now(io, .awake);
+    zcu.sema.claim_mutex.lockUncancelable(io);
+    thread(zcu, current_tid).stats.graph_lock_ns += nsSince(io, start);
 }
 pub fn unlockGraph(zcu: *Zcu) void {
     if (zcu.sema.active) {
@@ -314,6 +404,13 @@ pub fn beginUnit(pt: Zcu.PerThread, unit: AnalUnit) (Allocator.Error || error{An
         return .{ .pt = pt, .unit = unit, .result = .check, .locked = false };
     }
 
+    // Fast path (#11, change 1): a unit finished during this run answers without any lock.
+    if (s.done_bits.isDone(unit)) {
+        thread(zcu, pt.tid).stats.done_fast += 1;
+        if (std.debug.runtime_safety) assertDoneInTable(zcu, unit);
+        return .{ .pt = pt, .unit = unit, .result = .settled_ok, .locked = false };
+    }
+
     try releaseHeld(pt);
     const io = zcu.comp.io;
     s.claim_mutex.lockUncancelable(io);
@@ -423,6 +520,18 @@ pub fn endUnit(pt: Zcu.PerThread, unit: AnalUnit, failed: bool) void {
         entry.state = if (failed) .done_failed else .done_ok;
     }
     s.claim_cond.broadcast(io);
+    // Last step, after the claim entry (#11): a reader that sees the bit sees everything the
+    // unit wrote. Failed and deferred units keep going through the table.
+    if (!failed and !t.deferring) s.done_bits.setDone(zcu.gpa, unit) catch zcu.comp.setAllocFailure();
+}
+
+/// The obvious twin of the done-bit fast path: the claim table must agree.
+fn assertDoneInTable(zcu: *Zcu, unit: AnalUnit) void {
+    const s = &zcu.sema;
+    const io = zcu.comp.io;
+    s.claim_mutex.lockUncancelable(io);
+    defer s.claim_mutex.unlock(io);
+    assert(s.claims.get(unit).?.state == .done_ok);
 }
 
 /// For a declaration without a type annotation, analyzing its value also settles its type unit
@@ -522,6 +631,11 @@ pub fn runWorkers(pt: Zcu.PerThread, worker_count: u32, run: UnitRunner) (Alloca
     assert(s.claims.count() == 0);
     assert(s.deferred.items.len == 0);
 
+    // Done bits describe this run of the workers only: the serial tail and later updates
+    // reset units, so the bits are dropped when the workers stop.
+    try s.done_bits.init(zcu.gpa);
+    defer s.done_bits.deinit(zcu.gpa);
+
     s.active = true;
     s.done = false;
     s.in_flight = 0;
@@ -604,6 +718,45 @@ fn workerLoop(pt: Zcu.PerThread, run: UnitRunner) void {
         s.in_flight -= 1;
         s.claim_cond.broadcast(io);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Namespace re-scans on incremental updates (#10)
+
+/// Marker stored in `Namespace.generation` while one thread re-scans the namespace.
+pub const generation_scanning = std.math.maxInt(u32);
+
+pub const ScanStart = enum { up_to_date, mine };
+
+/// Decides who re-scans an outdated namespace. Returns `.mine` to exactly one caller, which must
+/// call `endScan`. Other callers wait until that scan ends, then see `.up_to_date`.
+pub fn beginScan(zcu: *Zcu, generation: *u32) ScanStart {
+    const s = &zcu.sema;
+    const io = zcu.comp.io;
+    while (true) { // ends: a scan always ends (it never waits for a unit), or this thread takes it
+        const g = @atomicLoad(u32, generation, .acquire);
+        if (g == zcu.generation) return .up_to_date;
+        if (g != generation_scanning) {
+            if (@cmpxchgStrong(u32, generation, g, generation_scanning, .acq_rel, .acquire) == null) return .mine;
+            continue;
+        }
+        s.scan_mutex.lockUncancelable(io);
+        defer s.scan_mutex.unlock(io);
+        while (@atomicLoad(u32, generation, .acquire) == generation_scanning) {
+            s.scan_cond.waitUncancelable(io, &s.scan_mutex);
+        }
+    }
+}
+
+/// Ends a scan started by `beginScan`. `ok == false` restores `old` so that the next caller
+/// retries the scan and reports the same error.
+pub fn endScan(zcu: *Zcu, generation: *u32, new: u32) void {
+    const s = &zcu.sema;
+    const io = zcu.comp.io;
+    s.scan_mutex.lockUncancelable(io);
+    defer s.scan_mutex.unlock(io);
+    @atomicStore(u32, generation, new, .release);
+    s.scan_cond.broadcast(io);
 }
 
 // ---------------------------------------------------------------------------------------------

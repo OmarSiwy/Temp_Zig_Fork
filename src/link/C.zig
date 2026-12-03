@@ -782,6 +782,25 @@ pub fn flush(c: *C, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std.Prog
             try need_navs.putNoClobber(gpa, nav, {});
         }
     }
+    // With `-freproducible` (issue #12), declarations arrived in thread order. Emit them, and so
+    // discover UAVs and C types, in name order instead, with the content identity breaking ties
+    // between equal fully qualified names. C's declare-before-use rule is kept by the forward
+    // declarations emitted below, which do not depend on this order.
+    if (zcu.sema.reproducible()) {
+        const keys = try arena.alloc(link.SortKey, need_navs.count());
+        for (keys, need_navs.keys(), 0..) |*k, nav, i| k.* = .{
+            .bytes = ip.getNav(nav).fqn.toSlice(ip),
+            .identity = Zcu.Identity.ofNav(pt, nav) catch |err| return diags.fail("{t}", .{err}),
+            .index = @intCast(i),
+        };
+        std.mem.sort(link.SortKey, keys, {}, link.SortKey.lessThan);
+        var sorted: std.array_hash_map.Auto(InternPool.Nav.Index, void) = .empty;
+        errdefer sorted.deinit(gpa);
+        try sorted.ensureTotalCapacity(gpa, keys.len);
+        for (keys) |k| sorted.putAssumeCapacityNoClobber(need_navs.keys()[k.index], {});
+        need_navs.deinit(gpa);
+        need_navs = sorted;
+    }
 
     // Using our knowledge of which NAVs are referenced, we now need to discover the set of UAVs and
     // C types which are referenced (and hence must be emitted). As above, this is necessary to make

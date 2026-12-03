@@ -907,24 +907,24 @@ pub const CType = union(enum) {
             .bool => try w.writeAll("bool"),
             .int => |int| try w.writeAll(@tagName(int)),
             .float => |float| try w.writeAll(@tagName(float)),
-            .@"fn" => |ty| try w.print("{f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
-            .@"enum" => |ty| try w.print("enum__{f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
-            .@"bitpack" => |ty| try w.print("bitpack__{f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
-            .@"struct" => |ty| try w.print("struct {f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
-            .union_auto => |ty| try w.print("struct {f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
-            .union_extern => |ty| try w.print("union {f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
-            .slice => |ty| try w.print("struct {f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
-            .opt => |ty| try w.print("struct {f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
-            .arr => |ty| try w.print("struct {f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
-            .vec => |ty| try w.print("struct {f}_{d}", .{ fmtZigType(ty, zcu), ty.toIntern() }),
-            .errunion => |eu| try w.print("struct errunion_{f}_{d}", .{
+            .@"fn" => |ty| try w.print("{f}_{f}", .{ fmtZigType(ty, zcu), c_codegen.idOfValue(zcu, ty.toIntern()) }),
+            .@"enum" => |ty| try w.print("enum__{f}_{f}", .{ fmtZigType(ty, zcu), c_codegen.idOfValue(zcu, ty.toIntern()) }),
+            .@"bitpack" => |ty| try w.print("bitpack__{f}_{f}", .{ fmtZigType(ty, zcu), c_codegen.idOfValue(zcu, ty.toIntern()) }),
+            .@"struct" => |ty| try w.print("struct {f}_{f}", .{ fmtZigType(ty, zcu), c_codegen.idOfValue(zcu, ty.toIntern()) }),
+            .union_auto => |ty| try w.print("struct {f}_{f}", .{ fmtZigType(ty, zcu), c_codegen.idOfValue(zcu, ty.toIntern()) }),
+            .union_extern => |ty| try w.print("union {f}_{f}", .{ fmtZigType(ty, zcu), c_codegen.idOfValue(zcu, ty.toIntern()) }),
+            .slice => |ty| try w.print("struct {f}_{f}", .{ fmtZigType(ty, zcu), c_codegen.idOfValue(zcu, ty.toIntern()) }),
+            .opt => |ty| try w.print("struct {f}_{f}", .{ fmtZigType(ty, zcu), c_codegen.idOfValue(zcu, ty.toIntern()) }),
+            .arr => |ty| try w.print("struct {f}_{f}", .{ fmtZigType(ty, zcu), c_codegen.idOfValue(zcu, ty.toIntern()) }),
+            .vec => |ty| try w.print("struct {f}_{f}", .{ fmtZigType(ty, zcu), c_codegen.idOfValue(zcu, ty.toIntern()) }),
+            .errunion => |eu| try w.print("struct errunion_{f}_{f}", .{
                 fmtZigType(eu.payload_ty, zcu),
-                eu.payload_ty.toIntern(),
+                c_codegen.idOfValue(zcu, eu.payload_ty.toIntern()),
             }),
-            .aligned => |aligned| try w.print("aligned__{d}_{f}_{d}", .{
+            .aligned => |aligned| try w.print("aligned__{d}_{f}_{f}", .{
                 aligned.alignment.toByteUnits().?,
                 fmtZigType(aligned.ty, zcu),
-                aligned.ty.toIntern(),
+                c_codegen.idOfValue(zcu, aligned.ty.toIntern()),
             }),
             .bigint => |bigint| try w.print("struct int_{d}x{d}", .{
                 bigint.limb_size.bits(),
@@ -1098,7 +1098,7 @@ pub const CType = union(enum) {
                 },
                 .error_set => switch (ty.toIntern()) {
                     .anyerror_type => try w.writeAll("anyerror"),
-                    else => try w.print("error_{d}", .{@backingInt(ty.toIntern())}),
+                    else => try w.print("error_{f}", .{c_codegen.idOfValue(zcu, ty.toIntern())}),
                 },
                 .optional => try w.print("opt_{f}", .{fmtZigType(ty.optionalChild(zcu), zcu)}),
                 .error_union => try w.print("errunion_{f}", .{fmtZigType(ty.errorUnionPayload(zcu), zcu)}),
@@ -1136,9 +1136,9 @@ pub const CType = union(enum) {
                     fmtZigType(ty.childType(zcu), zcu),
                 }),
 
-                .array => if (ty.sentinel(zcu)) |s| try w.print("arr_{d}s{d}_{f}", .{
+                .array => if (ty.sentinel(zcu)) |s| try w.print("arr_{d}s{f}_{f}", .{
                     ty.arrayLen(zcu),
-                    @backingInt(s.toIntern()),
+                    c_codegen.idOfValue(zcu, s.toIntern()),
                     fmtZigType(ty.childType(zcu), zcu),
                 }) else try w.print("arr_{d}_{f}", .{
                     ty.arrayLen(zcu),
@@ -1227,6 +1227,7 @@ pub const CType = union(enum) {
 };
 
 const Zcu = @import("../../Zcu.zig");
+const c_codegen = @import("../c.zig");
 const Type = @import("../../Type.zig");
 const Value = @import("../../Value.zig");
 const InternPool = @import("../../InternPool.zig");

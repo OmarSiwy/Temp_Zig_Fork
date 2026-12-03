@@ -35678,6 +35678,35 @@ pub fn setTypeName(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
+    // Inside a generic instance, a type that captures nothing is the same type for every
+    // instance, so it would be named after whichever instance created it first. With
+    // `order_independent` (issue #8), name it after the generic function instead.
+    const name_ctx: InternPool.NullTerminatedString, const fqn_ctx: InternPool.NullTerminatedString = ctx: {
+        if (!zcu.sema.order_independent) break :ctx .{ block.type_name_ctx, block.type_fqn_ctx };
+        const func = switch (sema.owner.unwrap()) {
+            .func => |f| f,
+            else => break :ctx .{ block.type_name_ctx, block.type_fqn_ctx },
+        };
+        const generic_owner = zcu.funcInfo(func).generic_owner;
+        if (generic_owner == .none) break :ctx .{ block.type_name_ctx, block.type_fqn_ctx };
+        const captures_nothing = switch (ip.indexToKey(wip.index)) {
+            inline .struct_type, .union_type, .enum_type, .opaque_type => |key| switch (key) {
+                .declared => |d| switch (d.captures) {
+                    .owned => |c| c.len == 0,
+                    .external => |c| c.len == 0,
+                },
+                .reified, .generated_union_tag => false,
+            },
+            else => false,
+        };
+        if (!captures_nothing) break :ctx .{ block.type_name_ctx, block.type_fqn_ctx };
+        const instance_nav = ip.getNav(zcu.funcInfo(func).owner_nav);
+        // Only replace the context when it is the instance itself, not a nested type's name.
+        if (block.type_fqn_ctx != instance_nav.fqn) break :ctx .{ block.type_name_ctx, block.type_fqn_ctx };
+        const owner_nav = ip.getNav(zcu.funcInfo(generic_owner).owner_nav);
+        break :ctx .{ owner_nav.name, owner_nav.fqn };
+    };
+
     strat: switch (name_strategy) {
         .anon => {
             // It would be neat to have "struct:line:column" but this name has
@@ -35696,14 +35725,14 @@ pub fn setTypeName(
                     io,
                     pt.tid,
                     "{f}__{s}_{x:0>16}",
-                    .{ block.type_name_ctx.fmt(ip), anon_prefix, id },
+                    .{ name_ctx.fmt(ip), anon_prefix, id },
                     .no_embedded_nulls,
                 ), try ip.getOrPutStringFmt(
                     gpa,
                     io,
                     pt.tid,
                     "{f}__{s}_{x:0>16}",
-                    .{ block.type_fqn_ctx.fmt(ip), anon_prefix, id },
+                    .{ fqn_ctx.fmt(ip), anon_prefix, id },
                     .no_embedded_nulls,
                 ), .none);
                 break :strat;
@@ -35715,18 +35744,18 @@ pub fn setTypeName(
                 io,
                 pt.tid,
                 "{f}__{s}_{d}",
-                .{ block.type_name_ctx.fmt(ip), anon_prefix, anon_n },
+                .{ name_ctx.fmt(ip), anon_prefix, anon_n },
                 .no_embedded_nulls,
             ), try ip.getOrPutStringFmt(
                 gpa,
                 io,
                 pt.tid,
                 "{f}__{s}_{d}",
-                .{ block.type_fqn_ctx.fmt(ip), anon_prefix, anon_n },
+                .{ fqn_ctx.fmt(ip), anon_prefix, anon_n },
                 .no_embedded_nulls,
             ), .none);
         },
-        .parent => wip.setName(ip, block.type_name_ctx, block.type_fqn_ctx, sema.owner.unwrap().nav_val.toOptional()),
+        .parent => wip.setName(ip, name_ctx, fqn_ctx, sema.owner.unwrap().nav_val.toOptional()),
         .func => {
             const fn_info = sema.code.getFnInfo(ip.funcZirBodyInst(sema.func_index).resolve(ip) orelse {
                 return sema.failTransitive(.{ .lost_tracking = ip.funcZirBodyInst(sema.func_index) });
@@ -35772,10 +35801,10 @@ pub fn setTypeName(
 
             w.writeByte(')') catch return error.OutOfMemory;
             wip.setName(ip, try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}{s}", .{
-                block.type_name_ctx.fmt(ip),
+                name_ctx.fmt(ip),
                 aw.written(),
             }, .no_embedded_nulls), try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}{s}", .{
-                block.type_fqn_ctx.fmt(ip),
+                fqn_ctx.fmt(ip),
                 aw.written(),
             }, .no_embedded_nulls), .none);
         },
@@ -35794,9 +35823,9 @@ pub fn setTypeName(
             };
             wip.setName(ip, try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}.{s}", .{
                 // this "{f}." should be elided, but there's currently no way to get the parent function
-                block.type_name_ctx.fmt(ip), var_name,
+                name_ctx.fmt(ip), var_name,
             }, .no_embedded_nulls), try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}.{s}", .{
-                block.type_fqn_ctx.fmt(ip), var_name,
+                fqn_ctx.fmt(ip), var_name,
             }, .no_embedded_nulls), .none);
         },
     }
