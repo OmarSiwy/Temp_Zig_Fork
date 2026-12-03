@@ -125,6 +125,13 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitSplit(LLVMTargetMachineRef targ_machin
 ZIG_EXTERN_C bool ZigLLVMLinkParts(LLVMContextRef context_ref, const char *const *bitcode, const size_t *bitcode_len,
     size_t n, bool internalize, LLVMModuleRef *module_out, char **error_message);
 
+// The thin link of `-fllvm-split=thin` (issue #9), over `n` modules written with `thin_summary`:
+// `in_paths[i]` is compiled to `out_paths[i]`, importing from the other modules. `keep` are the
+// names of the symbols that code outside these modules may refer to. Uses at most `jobs` threads.
+ZIG_EXTERN_C bool ZigLLVMThinLink(LLVMTargetMachineRef targ_machine_ref, const char *const *in_paths,
+    const char *const *out_paths, size_t n, const char *const *keep, size_t keep_len, bool is_dyn_lib,
+    bool allow_machine_outliner, unsigned jobs, char **error_message);
+
 ZIG_EXTERN_C LLVMTargetMachineRef ZigLLVMCreateTargetMachine(LLVMTargetRef T, const char *Triple,
     const char *CPU, const char *Features, LLVMCodeGenOptLevel Level, LLVMRelocMode Reloc,
     LLVMCodeModel CodeModel, bool function_sections, bool data_sections, ZigLLVMFloatABI float_abi,

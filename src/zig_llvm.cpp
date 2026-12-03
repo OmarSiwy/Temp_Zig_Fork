@@ -22,6 +22,8 @@
 
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/StringMap.h>
+#include <llvm/ADT/StringSet.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/ModuleSummaryAnalysis.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
@@ -41,6 +43,8 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/InitializePasses.h>
 #include <llvm/Linker/Linker.h>
+#include <llvm/LTO/Config.h>
+#include <llvm/LTO/LTO.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Passes/OptimizationLevel.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -49,7 +53,9 @@
 #include <llvm/Object/ArchiveWriter.h>
 #include <llvm/PassRegistry.h>
 #include <llvm/Support/CommandLine.h>
+#include <llvm/Support/Caching.h>
 #include <llvm/Support/FileSystem.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Process.h>
 #include <llvm/Support/ThreadPool.h>
 #include <llvm/Support/TimeProfiler.h>
@@ -58,6 +64,7 @@
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/Target/CodeGenCWrappers.h>
+#include <llvm/TargetParser/SubtargetFeature.h>
 #include <llvm/Transforms/IPO.h>
 #include <llvm/Transforms/IPO/AlwaysInliner.h>
 #include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
@@ -75,6 +82,7 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include <mutex>
 #include <new>
 #include <tuple>
 
@@ -808,6 +816,130 @@ ZIG_EXTERN_C bool ZigLLVMLinkParts(LLVMContextRef context_ref, const char *const
         return true;
     }
     *module_out = wrap(parsed->release());
+    return false;
+}
+
+// `-fllvm-split=thin` (issue #9). The thin link of the parts of one ZCU: read the summary of every
+// part, decide what each part imports from the others and which symbols stay visible, then optimize
+// and compile the parts in parallel. A linker does the same for `-flto=thin`; doing it here gives
+// object files that any linker takes. `lto::LTO` is the interface LLD itself uses.
+//
+// `in_paths[i]` is a part written with `thin_summary`, and `out_paths[i]` receives its object file.
+// `keep` holds the IR names that code outside the parts may refer to, which are Zig's exports.
+// Everything else that the parts share is hidden, and becomes internal wherever no other part needs
+// it. Runs on at most `jobs` threads besides the caller, which waits.
+ZIG_EXTERN_C bool ZigLLVMThinLink(LLVMTargetMachineRef targ_machine_ref, const char *const *in_paths,
+    const char *const *out_paths, size_t n, const char *const *keep, size_t keep_len, bool is_dyn_lib,
+    bool allow_machine_outliner, unsigned jobs, char **error_message)
+{
+    TargetMachine &tm = *reinterpret_cast<TargetMachine*>(targ_machine_ref);
+    // As in `ZigLLVMTargetMachineEmitToFile`. The setting is part of `tm.Options`, copied below.
+    if (!allow_machine_outliner) tm.setMachineOutliner(false);
+
+    // Backends report on their own threads.
+    std::mutex error_mutex;
+    std::string first_error;
+    auto note_error = [&](const std::string &message) {
+        std::lock_guard<std::mutex> lock(error_mutex);
+        if (first_error.empty()) first_error = message;
+    };
+
+    // Every backend creates its own target machine from this, configured like the caller's.
+    lto::Config conf;
+    conf.CPU = tm.getTargetCPU().str();
+    conf.MAttrs = SubtargetFeatures(tm.getTargetFeatureString()).getFeatures();
+    conf.Options = tm.Options;
+    conf.RelocModel = tm.getRelocationModel();
+    conf.CodeModel = tm.getCodeModel();
+    conf.CGOptLevel = tm.getOptLevel();
+    // Only ReleaseFast and ReleaseSafe get here: Debug has nothing to import for, and ReleaseSmall
+    // has one part. So the settings are those `ZigLLVMTargetMachineEmitToFile` uses outside Debug.
+    conf.OptLevel = 3;
+    conf.PTO.LoopUnrolling = true;
+    conf.PTO.SLPVectorization = true;
+    conf.PTO.LoopVectorization = true;
+    conf.PTO.LoopInterleaving = true;
+    conf.PTO.MergeFunctions = true;
+    conf.DisableVerify = !assertions_on;
+    conf.DiagHandler = [&](const DiagnosticInfo &info) {
+        if (info.getSeverity() != DS_Error) return;
+        std::string text;
+        raw_string_ostream os(text);
+        DiagnosticPrinterRawOStream printer(os);
+        info.print(printer);
+        note_error(text);
+    };
+
+    lto::LTO thin_link(std::move(conf), lto::createInProcessThinBackend(hardware_concurrency(std::max<unsigned>(1, jobs))));
+
+    StringSet<> kept;
+    for (size_t i = 0; i < keep_len; i += 1) kept.insert(keep[i]);
+
+    // The modules are read lazily, so the files stay mapped until the backends are done.
+    std::vector<std::unique_ptr<MemoryBuffer>> buffers;
+    buffers.reserve(n);
+    StringMap<size_t> part_of_module;
+    for (size_t i = 0; i < n; i += 1) {
+        ErrorOr<std::unique_ptr<MemoryBuffer>> buffer = MemoryBuffer::getFile(in_paths[i], /*IsText=*/false,
+            /*RequiresNullTerminator=*/false);
+        if (!buffer) {
+            *error_message = strdup(buffer.getError().message().c_str());
+            return true;
+        }
+        buffers.push_back(std::move(*buffer));
+        Expected<std::unique_ptr<lto::InputFile>> input = lto::InputFile::create(buffers.back()->getMemBufferRef());
+        if (!input) {
+            *error_message = strdup(toString(input.takeError()).c_str());
+            return true;
+        }
+        part_of_module[(*input)->getName()] = i;
+
+        // What a linker would have found out by resolving symbols. Every definition is in exactly one
+        // part (`Zcu.LlvmParts`), so each one prevails.
+        std::vector<lto::SymbolResolution> resolutions;
+        resolutions.reserve((*input)->symbols().size());
+        for (const lto::InputFile::Symbol &symbol : (*input)->symbols()) {
+            const bool is_default = symbol.getVisibility() == GlobalValue::DefaultVisibility;
+            lto::SymbolResolution resolution;
+            resolution.Prevailing = !symbol.isUndefined();
+            // A symbol without an IR name comes from assembly, which LLVM cannot see into.
+            resolution.VisibleToRegularObj = symbol.getIRName().empty() || symbol.isUsed() ||
+                kept.contains(symbol.getIRName());
+            resolution.ExportDynamic = is_dyn_lib && is_default && resolution.VisibleToRegularObj;
+            resolution.FinalDefinitionInLinkageUnit = resolution.Prevailing && (!is_dyn_lib || !is_default);
+            resolutions.push_back(resolution);
+        }
+        if (Error err = thin_link.add(std::move(*input), resolutions)) {
+            *error_message = strdup(toString(std::move(err)).c_str());
+            return true;
+        }
+    }
+
+    // Called by the backends, each on its own thread, once per module. A slot of `written` belongs to
+    // one module.
+    std::vector<char> written(n, 0);
+    auto add_stream = [&](unsigned task, const Twine &module_name) -> Expected<std::unique_ptr<CachedFileStream>> {
+        // The module name is the path the module was read from. Should that ever not be so, the task
+        // number still gives every module a file of its own, and the same one on every run: the
+        // modules are all inputs of the same link, so which file holds which does not matter.
+        const std::string name = module_name.str();
+        const auto found = part_of_module.find(name);
+        const size_t part = found != part_of_module.end() ? found->second : task % n;
+        std::error_code ec;
+        auto os = std::make_unique<raw_fd_ostream>(out_paths[part], ec, sys::fs::OF_None);
+        if (ec) return errorCodeToError(ec);
+        written[part] = 1;
+        return std::make_unique<CachedFileStream>(std::move(os), out_paths[part]);
+    };
+    if (Error err = thin_link.run(add_stream)) note_error(toString(std::move(err)));
+
+    for (size_t i = 0; i < n && first_error.empty(); i += 1) {
+        if (!written[i]) first_error = std::string("the thin link wrote no object for ") + in_paths[i];
+    }
+    if (!first_error.empty()) {
+        *error_message = strdup(first_error.c_str());
+        return true;
+    }
     return false;
 }
 

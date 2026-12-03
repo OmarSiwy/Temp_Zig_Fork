@@ -3718,9 +3718,7 @@ fn buildOutputType(
     // `-fllvm-split` is what Zig does to its own code, `-flto` is what the linker does to everything
     // (fork issue #9). Full LTO optimizes one module, and `-flto=thin` needs one thin module per part.
     if (llvm_split) |split| switch (create_module.resolved_options.lto) {
-        .none => if (split == .thin) {
-            fatal("-fllvm-split=thin without -flto=thin is not implemented yet (issue #9)", .{});
-        },
+        .none => {},
         .full => if (split == .thin) {
             fatal("-flto=full and -fllvm-split=thin contradict each other: full LTO optimizes the program as one module", .{});
         },

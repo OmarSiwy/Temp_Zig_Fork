@@ -310,6 +310,107 @@ pub fn loadGeneratedParts(
     return .{ context, module };
 }
 
+/// The target machine of the root module, as `emit` and `thinLink` need it. Owned by the caller.
+fn createTargetMachine(comp: *Compilation, llvm_triple: [:0]const u8) link.Error!*bindings.TargetMachine {
+    const target = comp.getTarget();
+
+    var llvm_target: *bindings.Target = undefined;
+    var error_message: [*:0]const u8 = undefined;
+    if (bindings.Target.getFromTriple(llvm_triple, &llvm_target, &error_message).toBool()) {
+        defer bindings.disposeMessage(error_message);
+        return comp.link_diags.fail("LLVM failed to parse '{s}': {s}", .{ llvm_triple, error_message });
+    }
+
+    const opt_level: bindings.CodeGenOptLevel = if (comp.root_mod.optimize_mode == .debug)
+        .None
+    else
+        .Aggressive;
+
+    const reloc_mode: bindings.RelocMode = if (comp.config.pic)
+        .PIC
+    else if (comp.config.link_mode == .dynamic)
+        bindings.RelocMode.DynamicNoPIC
+    else
+        .Static;
+
+    const code_model: bindings.CodeModel = switch (llvm.codeModel(comp.root_mod.code_model, target)) {
+        .default => .Default,
+        .tiny => .Tiny,
+        .small => .Small,
+        .kernel => .Kernel,
+        .medium => .Medium,
+        .large => .Large,
+    };
+
+    return bindings.TargetMachine.create(
+        llvm_target,
+        llvm_triple,
+        if (target.cpu.model.llvm_name) |s| s.ptr else null,
+        comp.root_mod.llvm_cpu_features.?,
+        opt_level,
+        reloc_mode,
+        code_model,
+        comp.config.function_sections,
+        comp.config.data_sections,
+        switch (target.abi.float()) {
+            .soft => .Soft,
+            else => .Hard,
+        },
+        if (target_util.llvmMachineAbi(target)) |s| s.ptr else null,
+        target_util.useEmulatedTls(target),
+    );
+}
+
+pub const ThinLinkOptions = struct {
+    llvm_triple: [:0]const u8,
+    /// One thin module per part, written by `emit` with `EmitOptions.thin`.
+    in_paths: []const [:0]const u8,
+    /// Receives one object file per part.
+    out_paths: []const [:0]const u8,
+    /// The names of the symbols that code outside the parts may refer to: the exports of the ZCU.
+    keep: []const [:0]const u8,
+};
+
+/// The thin link of `-fllvm-split=thin` (issue #9): reads the summary of every part, decides what
+/// each part imports from the others, then optimizes and compiles the parts in parallel, on at most
+/// `-j` threads. A linker does this for `-flto=thin`; here it gives object files for any linker.
+pub fn thinLink(comp: *Compilation, options: ThinLinkOptions) link.Error!void {
+    const n = options.in_paths.len;
+    assert(n > 1);
+    assert(options.out_paths.len == n);
+    const gpa = comp.gpa;
+    initializeLLVMTarget(comp.io, comp.getTarget().cpu.arch);
+
+    const target_machine = try createTargetMachine(comp, options.llvm_triple);
+    defer target_machine.dispose();
+
+    const ptrs = try gpa.alloc([*:0]const u8, 2 * n + options.keep.len);
+    defer gpa.free(ptrs);
+    const in_ptrs = ptrs[0..n];
+    const out_ptrs = ptrs[n..][0..n];
+    const keep_ptrs = ptrs[2 * n ..];
+    for (in_ptrs, options.in_paths) |*dst, src| dst.* = src.ptr;
+    for (out_ptrs, options.out_paths) |*dst, src| dst.* = src.ptr;
+    for (keep_ptrs, options.keep) |*dst, src| dst.* = src.ptr;
+
+    var error_message: [*:0]const u8 = undefined;
+    if (target_machine.thinLink(
+        in_ptrs.ptr,
+        out_ptrs.ptr,
+        n,
+        keep_ptrs.ptr,
+        keep_ptrs.len,
+        comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic,
+        // As in `emit`: LLVM's RISC-V backend enables the machine outliner, which miscompiles.
+        !comp.getTarget().cpu.arch.isRiscv(),
+        std.math.lossyCast(c_uint, comp.thread_limit),
+        &error_message,
+    )) {
+        defer bindings.disposeMessage(error_message);
+        return comp.link_diags.fail("LLVM failed to thin link {d} parts: {s}", .{ n, error_message });
+    }
+}
+
 pub const EmitOptions = struct {
     llvm_triple: [:0]const u8,
     /// More than one path: after whole-module optimization, split the module this many ways and
@@ -342,53 +443,10 @@ pub fn emit(
     });
     const log_opt_llvm_ir = debugLogScopeEnabled("opt-llvm-ir");
 
-    var llvm_target: *bindings.Target = undefined;
-    var error_message: [*:0]const u8 = undefined;
-    if (bindings.Target.getFromTriple(options.llvm_triple, &llvm_target, &error_message).toBool()) {
-        defer bindings.disposeMessage(error_message);
-        return diags.fail("LLVM failed to parse '{s}': {s}", .{ options.llvm_triple, error_message });
-    }
-
     const optimize_mode = comp.root_mod.optimize_mode;
 
-    const opt_level: bindings.CodeGenOptLevel = if (optimize_mode == .debug)
-        .None
-    else
-        .Aggressive;
-
-    const reloc_mode: bindings.RelocMode = if (comp.config.pic)
-        .PIC
-    else if (comp.config.link_mode == .dynamic)
-        bindings.RelocMode.DynamicNoPIC
-    else
-        .Static;
-
-    const code_model: bindings.CodeModel = switch (llvm.codeModel(comp.root_mod.code_model, target)) {
-        .default => .Default,
-        .tiny => .Tiny,
-        .small => .Small,
-        .kernel => .Kernel,
-        .medium => .Medium,
-        .large => .Large,
-    };
-
-    var target_machine = bindings.TargetMachine.create(
-        llvm_target,
-        options.llvm_triple,
-        if (target.cpu.model.llvm_name) |s| s.ptr else null,
-        comp.root_mod.llvm_cpu_features.?,
-        opt_level,
-        reloc_mode,
-        code_model,
-        comp.config.function_sections,
-        comp.config.data_sections,
-        switch (target.abi.float()) {
-            .soft => .Soft,
-            else => .Hard,
-        },
-        if (target_util.llvmMachineAbi(target)) |s| s.ptr else null,
-        target_util.useEmulatedTls(target),
-    );
+    var error_message: [*:0]const u8 = undefined;
+    var target_machine = try createTargetMachine(comp, options.llvm_triple);
     errdefer target_machine.dispose();
 
     if (comp.llvm_opt_bisect_limit >= 0) {

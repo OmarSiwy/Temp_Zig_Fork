@@ -171,6 +171,21 @@ pub const TargetMachine = opaque {
         jobs: c_uint,
     ) bool;
 
+    /// Compiles `n` thin modules to `n` object files, each importing from the others (issue #9).
+    pub const thinLink = ZigLLVMThinLink;
+    extern fn ZigLLVMThinLink(
+        T: *TargetMachine,
+        in_paths: [*]const [*:0]const u8,
+        out_paths: [*]const [*:0]const u8,
+        n: usize,
+        keep: [*]const [*:0]const u8,
+        keep_len: usize,
+        is_dyn_lib: bool,
+        allow_machine_outliner: bool,
+        jobs: c_uint,
+        ErrorMessage: *[*:0]const u8,
+    ) bool;
+
     pub const createTargetDataLayout = LLVMCreateTargetDataLayout;
     extern fn LLVMCreateTargetDataLayout(*TargetMachine) *TargetData;
 };

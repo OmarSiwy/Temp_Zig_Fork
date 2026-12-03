@@ -273,4 +273,41 @@ else
     done
 fi
 
+# 8. `-fllvm-split=thin` without LTO: the compiler runs the thin link itself, over the Zig parts, and
+# writes object files, so any linker will do. The only way to optimize across parts on Mach-O.
+many_parts -fllvm-split=thin
+many_parts -fllvm-split=thin -fno-lld
+no_calls "4 parts, -fllvm-split=thin: calls across parts are inlined" -fllvm-split=thin
+if [ -n "${LTO_SKIP_CROSS:-}" ]; then
+    skip "4 parts, -fllvm-split=thin: link for aarch64-macos (LTO_SKIP_CROSS)"
+elif build "$zig" build-exe "$tmp/cross" -target aarch64-macos -OReleaseFast -fllvm-parts=4 \
+    -fllvm-split=thin "$dir/main.zig" "$dir/add.c"; then
+    ok "4 parts, -fllvm-split=thin: link for aarch64-macos"
+else
+    bad "4 parts, -fllvm-split=thin: link for aarch64-macos"
+fi
+
+# 9. A dynamic library has the same dynamic symbols in every mode: the exports, and not the hidden
+# export or anything the parts share.
+dyn_symbols() {
+    build "$zig" build-lib "$tmp/libmodes.so" -dynamic -OReleaseFast "$@" "$dir/lib.zig" &&
+        "$nm" -D --defined-only "$tmp/libmodes.so" | sed 's/^[0-9a-f]* *//' | sort
+}
+if [ -z "$nm" ]; then
+    skip "dynamic symbols of a library (nm not found)"
+elif dyn_symbols -fllvm-parts=1 >"$tmp/want" && grep -q ' lto_lib_visible$' "$tmp/want" &&
+    grep -q ' lto_lib_var$' "$tmp/want" && ! grep -q 'lto_lib_hidden' "$tmp/want"; then
+    for flags in "-fllvm-parts=4" "-fllvm-parts=4 -fllvm-split=thin" "-fllvm-parts=4 -flto=full" \
+        "-fllvm-parts=4 -flto=thin"; do
+        # shellcheck disable=SC2086 # several options in one word
+        if dyn_symbols $flags >"$tmp/got" && cmp -s "$tmp/want" "$tmp/got"; then
+            ok "dynamic symbols of a library, $flags"
+        else
+            bad "dynamic symbols of a library, $flags"
+        fi
+    done
+else
+    bad "dynamic symbols of a library with one part"
+fi
+
 exit $fail

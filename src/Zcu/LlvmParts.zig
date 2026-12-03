@@ -212,6 +212,31 @@ pub fn updateExports(pt: Zcu.PerThread, exports: []const Zcu.Export.Index) link.
     }
 }
 
+/// The names under which the ZCU exports something. These are the symbols of the parts that code
+/// outside them may refer to, which a thin link has to be told (`-fllvm-split=thin`): everything else
+/// the parts share is hidden (`Object.setUnexportedLinkage`), but so is a hidden export.
+///
+/// Includes exports that `updateExports` dropped; a name that no part defines does no harm.
+pub fn exportNames(zcu: *const Zcu, arena: Allocator) Allocator.Error![]const [:0]const u8 {
+    const ip = &zcu.intern_pool;
+    var count: usize = zcu.single_exports.count();
+    for (zcu.multi_exports.values()) |range| count += range.len;
+    const names = try arena.alloc([:0]const u8, count);
+    var next: usize = 0;
+    for (zcu.single_exports.values()) |index| {
+        names[next] = index.ptr(zcu).opts.name.toSlice(ip);
+        next += 1;
+    }
+    for (zcu.multi_exports.values()) |range| {
+        for (zcu.all_exports.items[range.index..][0..range.len]) |*exported| {
+            names[next] = exported.opts.name.toSlice(ip);
+            next += 1;
+        }
+    }
+    assert(next == count);
+    return names;
+}
+
 /// Handles every outstanding request, so that each part can be flushed on its own, in parallel with
 /// the others. Called before flush, when no other thread uses the parts.
 pub fn finish(pt: Zcu.PerThread) link.Error!void {

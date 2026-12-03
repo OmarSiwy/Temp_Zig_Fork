@@ -65,9 +65,18 @@ With `-fllvm-parts=1` every mode is what upstream does. With N parts:
 
 | `-flto` | Debug | ReleaseFast, ReleaseSafe | Files the linker gets |
 |---|---|---|---|
-| none | each part compiled on its own, in parallel | parts joined, optimized as one module, machine code generated in N parts in parallel | N objects |
+| none, `-fllvm-split=codegen` (default) | each part compiled on its own, in parallel | parts joined, optimized as one module, machine code generated in N parts in parallel | N objects |
+| none, `-fllvm-split=thin` | as above: at O0 nothing is optimized across functions | each part is a thin module; the compiler runs the thin link itself, then imports, optimizes and generates code for the parts in parallel, on at most `-j` threads | N objects |
 | `full` | parts joined; LLD optimizes | parts joined, full pre-link pipeline; LLD optimizes on one thread | 1 bitcode file |
 | `thin` | each part is a thin module (O0 pre-link, with a summary); LLD runs ThinLTO | each part is a thin module; LLD imports between the Zig parts and the C and C++ objects, then optimizes and generates code in parallel, on at most `-j` threads | N bitcode files |
+
+`-fllvm-split=thin` and `-flto=thin` are one mechanism run in two places: the same parts, the
+same summaries, the same LLVM code. With `-flto=thin` the linker runs it over everything it is
+given. With `-fllvm-split=thin` the compiler runs it over the Zig parts only and writes object
+files, so it works with every linker, Mach-O included. A program with module-level assembly, and
+a build with `-femit-llvm-ir`, `-femit-llvm-bc` or `--time-report`, falls back to
+`-fllvm-split=codegen`. What stays visible after the thin link is what the program exports;
+everything else the parts share is hidden and is dropped or made internal where nothing needs it.
 
 `-flto=thin` with one part writes what upstream writes: bitcode without a summary, which LLD
 treats as a full-LTO module, so Zig and C code are optimized apart. Real ThinLTO for Zig code

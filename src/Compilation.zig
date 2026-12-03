@@ -2717,7 +2717,8 @@ pub fn llvmSplit(comp: *const Compilation) LlvmSplit {
 /// | `-flto` | Debug                        | ReleaseFast, ReleaseSafe                         |
 /// |---------|------------------------------|--------------------------------------------------|
 /// | none    | not joined: LLVM optimizes   | joined, optimized whole, split again for code    |
-/// |         | nothing across functions     | generation (`-fllvm-split=codegen`)              |
+/// |         | nothing across functions     | generation (`-fllvm-split=codegen`); not joined, |
+/// |         |                              | thin link in `flush` (`-fllvm-split=thin`)       |
 /// | full    | joined: the linker gets the one module it gets with one part                    |
 /// | thin    | not joined: the linker imports across the parts and the C objects               |
 fn joinLlvmParts(comp: *const Compilation, zcu: *const Zcu) bool {
@@ -2729,7 +2730,7 @@ fn joinLlvmParts(comp: *const Compilation, zcu: *const Zcu) bool {
         .full => true,
         // `-fllvm-split` cannot say otherwise: `main.zig` rejects the combination.
         .thin => false,
-        .none => comp.root_mod.optimize_mode != .debug,
+        .none => comp.root_mod.optimize_mode != .debug and comp.llvmSplit() == .codegen,
     };
 }
 
@@ -2740,7 +2741,8 @@ fn llvmPartsThin(comp: *const Compilation) bool {
     return switch (comp.config.lto) {
         .thin => true,
         .full => unreachable, // joined
-        .none => false,
+        // In Debug there is nothing to import for: the parts are compiled as they are.
+        .none => comp.root_mod.optimize_mode != .debug and comp.llvmSplit() == .thin,
     };
 }
 
@@ -3388,12 +3390,29 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             defer for (llvm_bitcodes) |bitcode| gpa.free(bitcode);
 
             const join_parts = zcu.llvm_parts.len == 1 or comp.joinLlvmParts(zcu);
+            // `-fllvm-split=thin` without LTO: the parts are written as thin modules next to where
+            // their objects go, and the thin link below turns them into those objects.
+            const thin_link = !join_parts and comp.config.lto == .none and comp.llvmPartsThin();
+            const thin_count = if (thin_link) zcu_obj_paths.len else 0;
+            // Each thin module, as a path for LLVM and relative to the directory of its object.
+            const thin_strs = try arena.alloc([:0]const u8, thin_count);
+            const thin_sub_paths = try arena.alloc([]const u8, thin_count);
+            for (
+                thin_strs,
+                thin_sub_paths,
+                zcu_obj_path_strs[0..thin_count],
+                zcu_obj_paths[0..thin_count],
+            ) |*str, *sub_path, obj_str, obj| {
+                str.* = try arena.printSentinel("{s}.bc", .{obj_str}, 0);
+                sub_path.* = try arena.print("{s}.bc", .{obj.sub_path});
+            }
+            const part_out_strs = if (thin_link) thin_strs else zcu_obj_path_strs;
             if (zcu.llvm_parts.len > 1) {
                 comp.flushLlvmParts(
                     tid,
                     llvm_bitcodes,
                     llvm_triple,
-                    if (join_parts) null else zcu_obj_path_strs,
+                    if (join_parts) null else part_out_strs,
                 ) catch |err| switch (err) {
                     error.AlreadyReported => return,
                     else => |e| return e,
@@ -3471,6 +3490,26 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                         const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
                         break :p try p.toStringZ(arena);
                     },
+                }) catch |err| switch (err) {
+                    error.AlreadyReported => return,
+                    else => |e| return e,
+                };
+            }
+
+            if (thin_link) {
+                const sub_prog_node = comp.link_prog_node.start("LLVM Thin Link", 0);
+                defer sub_prog_node.end();
+                // The thin modules are intermediate files. They go whether or not the link worked.
+                defer for (zcu_obj_paths, thin_sub_paths) |obj, sub_path| {
+                    obj.root_dir.handle.deleteFile(io, sub_path) catch |err| {
+                        log.warn("failed to delete '{s}': {t}", .{ sub_path, err });
+                    };
+                };
+                libllvm.thinLink(comp, .{
+                    .llvm_triple = llvm_triple,
+                    .in_paths = thin_strs,
+                    .out_paths = zcu_obj_path_strs,
+                    .keep = try Zcu.LlvmParts.exportNames(zcu, arena),
                 }) catch |err| switch (err) {
                     error.AlreadyReported => return,
                     else => |e| return e,
