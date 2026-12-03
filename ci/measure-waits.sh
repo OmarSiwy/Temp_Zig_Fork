@@ -10,7 +10,7 @@
 # 3. perf stat for both: cycles, instructions, cache misses, context switches.
 #
 # Usage: ci/measure-waits.sh <zig> <options.zig> [out-dir]
-#   options.zig   the build_options module for src/main.zig (HANDOFF.md, section 3)
+#   options.zig   the build_options module for src/main.zig (`zig build` writes one to .zig-cache/o/*/options.zig)
 # Nothing here was run by its author.
 set -eu
 zig=${1:?usage: ci/measure-waits.sh <zig> <options.zig> [out-dir]}

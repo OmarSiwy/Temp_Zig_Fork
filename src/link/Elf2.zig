@@ -12747,7 +12747,7 @@ fn resetDynamicTables(elf: *Elf) Error!void {
 /// and in the order of symbol names (fork issue #12, E6).
 ///
 /// Sorting these tables would not do: their sizes and contents record what was added and removed
-/// on the way (HANDOFF.md, E6). A symbol that is first found in a shared object and later defined
+/// on the way (issue #12). A symbol that is first found in a shared object and later defined
 /// by the ZCU leaves behind a free `.rela.dyn` entry, a dead PLT slot, a name in `.dynstr` and a
 /// version number, and whether it does depends on which link task came first. So the tables are
 /// emptied, and the functions that keep them up to date in every link fill them once more. Those
