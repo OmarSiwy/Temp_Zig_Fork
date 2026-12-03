@@ -36,6 +36,8 @@ run() {
 run sema_order "$root/test/sema_order/run.sh" "$zig" $ref
 # The counters that decide spare workers (issue #11).
 run sema_stats "$root/test/sema_stats.sh" "$zig"
+# Incremental updates after random edits (issue #10).
+run incremental_random "$root/test/incremental_random.sh" "$zig"
 # N LLVM builders (issue #9).
 run llvm_parts "$root/test/llvm_parts/run.sh" "$zig"
 # LTO modes and -fllvm-split (issue #9).

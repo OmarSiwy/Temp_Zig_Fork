@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Generates test/incremental/parallel_random_edits_{1,2,3,4}. Run from the repository root.
+"""Usage: gen_incremental_random_edits.py <directory> [seed]...
+
+Writes one incremental test case per seed. test/incremental_random.sh generates and runs them.
 
 Each case is a small generated program and 50 random edits to it: change a constant, change its
 type, rename, add or remove a declaration, change the number of fields of a struct, or break one
@@ -11,7 +13,9 @@ also checks this script.
 The output depends only on the seeds below. Nothing here is random between runs.
 """
 
+import os
 import random
+import sys
 
 SEEDS = (1, 2, 3, 4)
 STEPS = 50
@@ -233,9 +237,9 @@ def generate(seed):
 
     out.append(ZIG)
     out.append('#update "clean build of the final sources"\n' + stdout())
-    with open("test/incremental/parallel_random_edits_%d" % seed, "w", newline="\n") as f:
+    with open(os.path.join(sys.argv[1], "random_edits_%d" % seed), "w", newline="\n") as f:
         f.write("".join(out))
 
 
-for seed in SEEDS:
+for seed in [int(a) for a in sys.argv[2:]] or SEEDS:
     generate(seed)

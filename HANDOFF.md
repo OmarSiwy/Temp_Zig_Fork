@@ -200,15 +200,8 @@ What is written:
 
 Steps:
 
-1. **Compile the C++** against LLVM 23: `nix build .#from-source`. If `splitCodeGen` or
-   `createTargetMachine` changed signature, first fix `ci/llvm_split_check.cpp`, which uses
-   the same calls standalone:
-   ```sh
-   clang++ -std=c++17 $(llvm-config --cxxflags) ci/llvm_split_check.cpp -o /tmp/split \
-     $(llvm-config --ldflags --libs) && /tmp/split ci/llvm_split_input.ll && nm /tmp/part*.o
-   ```
-   Expect `sum`, `other` and `main` spread over three objects and `add` promoted to a hidden
-   external.
+1. Done: `nix build .#from-source` compiles the C++ against LLVM 23, which has no `splitCodeGen`; the
+   code uses `SplitModule`.
 2. **Gate 4 (inlining)**: the `a.zig`/`b.zig` example in the issue with `-OReleaseFast
    -fllvm-parts=8 -femit-llvm-ir`: the optimized IR of `sum` must contain no `call`. It
    should pass by construction, since the split comes after optimization.
@@ -330,7 +323,6 @@ it is a plain value, as `VectorIndex` is.
 | `src/zig_llvm.cpp`, `src/codegen/llvm/lib.zig`, `src/Compilation.zig` (`llvmPartCount`) | P8 |
 | `test/sema_order/` | Order-independence examples and `run.sh` |
 | `ci/measure.sh` | P1 measurements (8+ cores) |
-| `ci/llvm_split_check.cpp`, `ci/llvm_split_input.ll` | P8 C++ API check |
 | `doc/parallel-sema.md` | User doc: when threads are used, the six allowed differences, flags |
 
 ## 8. Rules to keep (from the plan and the skill)
