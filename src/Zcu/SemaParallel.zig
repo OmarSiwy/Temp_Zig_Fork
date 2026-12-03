@@ -470,10 +470,6 @@ pub fn onMyStack(pt: Zcu.PerThread, unit: AnalUnit) bool {
     return thread(pt.zcu, pt.tid).in_progress.contains(unit);
 }
 
-pub fn inProgress(pt: Zcu.PerThread) *std.array_hash_map.Auto(AnalUnit, ?*const Zcu.DependencyReason) {
-    return &thread(pt.zcu, pt.tid).in_progress;
-}
-
 pub fn isDeferring(pt: Zcu.PerThread) bool {
     return thread(pt.zcu, pt.tid).deferring;
 }

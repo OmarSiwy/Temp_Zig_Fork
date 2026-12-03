@@ -36276,7 +36276,7 @@ pub fn failWithDependencyLoop(
         return sema.failTransitive(.dependency_loop);
     }
 
-    const in_progress = Zcu.SemaParallel.inProgress(pt);
+    const in_progress = &Zcu.SemaParallel.thread(zcu, pt.tid).in_progress;
     const in_progress_len = in_progress.count();
     var index = in_progress.getIndex(want).? + 1;
 
