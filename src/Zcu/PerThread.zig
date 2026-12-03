@@ -373,6 +373,10 @@ fn seedErrorNames(pt: Zcu.PerThread) Allocator.Error!void {
 
     for (files) |file_index| {
         const zir = zcu.fileByIndex(file_index).zir orelse continue;
+        // AstGen drops a declaration which has an error, but its instructions stay in the list. A switch
+        // gets its payload last, so a dropped one may have none. Names which only appear in prongs are
+        // then numbered during analysis. That cannot show in an output file: there is an error to report.
+        const switch_payloads_valid = !zir.hasCompileErrors();
         const tags = zir.instructions.items(.tag);
         const datas = zir.instructions.items(.data);
         for (tags, datas, 0..) |tag, data, i| switch (tag) {
@@ -382,7 +386,7 @@ fn seedErrorNames(pt: Zcu.PerThread) Allocator.Error!void {
                 const names: []const Zir.NullTerminatedString = @ptrCast(zir.extra[extra.end..][0..extra.data.fields_len]);
                 for (names) |name| try pt.seedErrorName(zir.nullTerminatedString(name));
             },
-            .switch_block, .switch_block_ref, .switch_block_err_union => {
+            .switch_block, .switch_block_ref, .switch_block_err_union => if (switch_payloads_valid) {
                 const sb = zir.getSwitchBlock(@fromBackingInt(@intCast(i)));
                 for (sb.item_infos) |info| switch (info.unwrap()) {
                     .error_value => |name| try pt.seedErrorName(zir.nullTerminatedString(name)),
