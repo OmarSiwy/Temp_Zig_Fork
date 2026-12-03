@@ -19285,7 +19285,19 @@ fn structInitAnon(
         .any_field_aligns = false,
         .bitpack_backing_int_type = .none,
     })) {
-        .existing => |ty| .fromInterned(ty),
+        .existing => |existing| ty: {
+            if (check_reified) {
+                const fields = try sema.arena.alloc(ReifiedField, types.len);
+                for (fields, names, types, values_no_comptime) |*field, name, field_ty, field_val| field.* = .{
+                    .name = name,
+                    .ty = field_ty,
+                    .value = field_val,
+                    .is_comptime = field_val != .none,
+                };
+                checkReified(zcu, existing, .{}, fields);
+            }
+            break :ty .fromInterned(existing);
+        },
         .wip => |wip| ty: {
             errdefer wip.cancel(ip, pt.tid);
             try sema.setTypeName(block, &wip, .anon, "struct", inst);
@@ -20420,6 +20432,7 @@ fn zirReifyStruct(
     var any_comptime_fields = false;
     var any_field_defaults = false;
     var any_field_aligns = false;
+    const check_fields = try sema.arena.alloc(ReifiedField, if (check_reified) fields_len else 0);
 
     // TODO: use a longer hash!
     var hasher: TypeHasher = .init(pt);
@@ -20482,12 +20495,13 @@ fn zirReifyStruct(
             any_comptime_fields = true;
         }
 
+        var field_align: Alignment = .none;
         if (field_attr_align.optionalValue(zcu)) |align_val| {
             if (layout == .@"bitpack") {
                 return sema.fail(block, field_attrs_src, "bitpack struct fields cannot be aligned", .{});
             }
             // Trigger a compile error if the alignment is invalid.
-            _ = try sema.validateAlign(block, field_attrs_src, align_val.toUnsignedInt(zcu));
+            field_align = try sema.validateAlign(block, field_attrs_src, align_val.toUnsignedInt(zcu));
             any_field_aligns = true;
         }
 
@@ -20497,6 +20511,13 @@ fn zirReifyStruct(
             field_attr_align,
             field_default,
         });
+        if (check_reified) check_fields[field_idx] = .{
+            .name = field_name,
+            .ty = (try field_types_arr.elemValue(pt, field_idx)).toIntern(),
+            .value = field_default,
+            .alignment = field_align,
+            .is_comptime = field_attr_comptime.toBool(),
+        };
     }
 
     switch (try ip.getReifiedStructType(gpa, io, pt.tid, .{
@@ -20510,6 +20531,10 @@ fn zirReifyStruct(
         .bitpack_backing_int_type = if (backing_int_ty) |ty| ty.toIntern() else .none,
     })) {
         .existing => |ty| {
+            if (check_reified) checkReified(zcu, ty, .{
+                .layout = layout,
+                .backing_ty = if (backing_int_ty) |backing| backing.toIntern() else .none,
+            }, check_fields);
             try sema.addTypeReferenceEntry(src, .fromInterned(ty));
             // No need for `ensureNamespaceUpToDate` because this type's namespace is always empty.
             return .fromIntern(ty);
@@ -20698,6 +20723,7 @@ fn zirReifyUnion(
     // a hash representing the inputs for deduplication purposes.
 
     var any_field_aligns = false;
+    const check_fields = try sema.arena.alloc(ReifiedField, if (check_reified) fields_len else 0);
 
     // TODO: use a longer hash!
     var hasher: TypeHasher = .init(pt);
@@ -20729,14 +20755,20 @@ fn zirReifyUnion(
             try field_attrs_arr.elemValue(pt, field_idx),
             std.lang.Type.Union.FieldAttributes,
         );
+        var field_align: Alignment = .none;
         if (field_attrs.@"align") |bytes| {
             if (layout == .@"bitpack") {
                 return sema.fail(block, field_attrs_src, "bitpack union fields cannot be aligned", .{});
             }
             // Trigger a compile error if the alignment is invalid.
-            _ = try sema.validateAlign(block, field_attrs_src, bytes);
+            field_align = try sema.validateAlign(block, field_attrs_src, bytes);
             any_field_aligns = true;
         }
+        if (check_reified) check_fields[field_idx] = .{
+            .name = field_name,
+            .ty = (try field_types_arr.elemValue(pt, field_idx)).toIntern(),
+            .alignment = field_align,
+        };
     }
 
     switch (try ip.getReifiedUnionType(gpa, io, pt.tid, .{
@@ -20754,6 +20786,10 @@ fn zirReifyUnion(
         .bitpack_backing_int_type = if (explicit_bitpack_backing_type) |ty| ty.toIntern() else .none,
     })) {
         .existing => |ty| {
+            if (check_reified) checkReified(zcu, ty, .{
+                .layout = layout,
+                .backing_ty = if (explicit_tag_ty orelse explicit_bitpack_backing_type) |arg_ty| arg_ty.toIntern() else .none,
+            }, check_fields);
             try sema.addTypeReferenceEntry(src, .fromInterned(ty));
             // No need for `ensureNamespaceUpToDate` because this type's namespace is always empty.
             return .fromIntern(ty);
@@ -20896,6 +20932,8 @@ fn zirReifyEnum(
     // As well as validation, we're going to gather some information about the fields, and construct
     // a hash representing the inputs for deduplication purposes.
 
+    const check_fields = try sema.arena.alloc(ReifiedField, if (check_reified) fields_len else 0);
+
     // TODO: use a longer hash!
     var hasher: TypeHasher = .init(pt);
     try hasher.auto(tag_ty.toIntern());
@@ -20909,6 +20947,10 @@ fn zirReifyEnum(
         const field_name_val = try field_names_arr.elemValue(pt, field_idx);
         const field_name = try sema.sliceToIpString(block, field_names_src, field_name_val, .{ .simple = .enum_field_names });
         try hasher.auto(field_name);
+        if (check_reified) check_fields[field_idx] = .{
+            .name = field_name,
+            .value = (try field_values_arr.elemValue(pt, field_idx)).toIntern(),
+        };
     }
 
     switch (try ip.getReifiedEnumType(gpa, io, pt.tid, .{
@@ -20919,6 +20961,10 @@ fn zirReifyEnum(
         .int_tag_type = tag_ty.toIntern(),
     })) {
         .existing => |ty| {
+            if (check_reified) checkReified(zcu, ty, .{
+                .backing_ty = tag_ty.toIntern(),
+                .nonexhaustive = nonexhaustive,
+            }, check_fields);
             try sema.addTypeReferenceEntry(src, .fromInterned(ty));
             // No need for `ensureNamespaceUpToDate` because this type's namespace is always empty.
             return .fromIntern(ty);
@@ -35639,9 +35685,14 @@ fn getExpectedBuiltinFnType(sema: *Sema, decl: Zcu.StdLangDecl) CompileError!Typ
 pub const TypeHasher = struct {
     h: std.hash.Wyhash = .init(0),
     pt: ?Zcu.PerThread,
+    /// `--debug-reify-hash-collide`
+    collide: bool,
 
     pub fn init(pt: Zcu.PerThread) TypeHasher {
-        return .{ .pt = if (pt.zcu.sema.order_independent) pt else null };
+        return .{
+            .pt = if (pt.zcu.sema.order_independent) pt else null,
+            .collide = pt.zcu.sema.config.reify_hash_collide,
+        };
     }
 
     pub fn auto(th: *TypeHasher, v: anytype) Allocator.Error!void {
@@ -35655,9 +35706,113 @@ pub const TypeHasher = struct {
     }
 
     pub fn final(th: *TypeHasher) u64 {
+        if (check_reified and th.collide) return 0;
         return th.h.final();
     }
 };
+
+/// The intern pool finds a reified type by its ZIR instruction and `type_hash` alone, so two types
+/// with equal hashes silently become one. Debug compilers compare the type that was found with the
+/// one that was asked for (issue #8). This compares intern-pool indices, not identities, so it does
+/// not depend on the hashing code it checks.
+pub const check_reified = @import("builtin").mode == .debug;
+
+/// What `type_hash` covers of a reified type, except its fields.
+const ReifiedHeader = struct {
+    layout: std.lang.Type.ContainerLayout = .auto,
+    /// The backing integer type or tag type if the source gives one, otherwise `.none`.
+    backing_ty: InternPool.Index = .none,
+    nonexhaustive: bool = false,
+};
+
+/// What `type_hash` covers of one field of a reified type.
+pub const ReifiedField = struct {
+    name: InternPool.NullTerminatedString,
+    /// `.none` in an enum.
+    ty: InternPool.Index = .none,
+    /// Default value of a struct field, or tag value of an enum field.
+    value: InternPool.Index = .none,
+    alignment: Alignment = .none,
+    is_comptime: bool = false,
+};
+
+/// Panics if `existing` is not the type described by `header` and `fields`. Does not compare whether
+/// a union has a safety tag: `type_hash` leaves that out on purpose, as upstream does.
+pub fn checkReified(
+    zcu: *Zcu,
+    existing: InternPool.Index,
+    header: ReifiedHeader,
+    fields: []const ReifiedField,
+) void {
+    comptime assert(check_reified);
+    const ip = &zcu.intern_pool;
+    const ty: Type = .fromInterned(existing);
+    const key = ip.indexToKey(existing);
+    // Backing types that the source does not give are filled in by type resolution.
+    const found_header: ReifiedHeader, const found_len: usize = switch (key) {
+        .struct_type => found: {
+            const s = ip.loadStructType(existing);
+            const explicit = s.layout == .@"bitpack" and s.bitpack_backing_mode == .explicit;
+            break :found .{ .{
+                .layout = s.layout,
+                .backing_ty = if (explicit) s.bitpack_backing_int_type else .none,
+            }, s.field_names.len };
+        },
+        .union_type => found: {
+            const u = ip.loadUnionType(existing);
+            break :found .{ .{
+                .layout = u.layout,
+                .backing_ty = if (u.layout == .@"bitpack")
+                    (if (u.bitpack_backing_mode == .explicit) u.bitpack_backing_int_type else .none)
+                else
+                    (if (u.enum_tag_mode == .explicit) u.enum_tag_type else .none),
+            }, u.reified_field_names.len };
+        },
+        .enum_type => found: {
+            const e = ip.loadEnumType(existing);
+            break :found .{ .{
+                .backing_ty = e.int_tag_type,
+                .nonexhaustive = e.nonexhaustive,
+            }, e.field_names.len };
+        },
+        else => unreachable, // not a kind of type that is reified by hash
+    };
+    if (!std.meta.eql(found_header, header) or found_len != fields.len) std.debug.panic(
+        "two reified types have the same type_hash: '{f}' has {d} fields and {any}, expected {d} fields and {any}",
+        .{ ty.fmt(zcu), found_len, found_header, fields.len, header },
+    );
+    for (fields, 0..) |field, i| {
+        const found: ReifiedField = switch (key) {
+            .struct_type => found: {
+                const s = ip.loadStructType(existing);
+                break :found .{
+                    .name = s.field_names.get(ip)[i],
+                    .ty = s.field_types.get(ip)[i],
+                    .value = if (s.field_defaults.len == 0) .none else s.field_defaults.get(ip)[i],
+                    .alignment = s.field_aligns.getOrNone(ip, i),
+                    .is_comptime = s.field_is_comptime_bits.get(ip, i),
+                };
+            },
+            .union_type => found: {
+                const u = ip.loadUnionType(existing);
+                break :found .{
+                    .name = u.reified_field_names.get(ip)[i],
+                    .ty = u.field_types.get(ip)[i],
+                    .alignment = u.field_aligns.getOrNone(ip, i),
+                };
+            },
+            .enum_type => found: {
+                const e = ip.loadEnumType(existing);
+                break :found .{ .name = e.field_names.get(ip)[i], .value = e.field_values.get(ip)[i] };
+            },
+            else => unreachable, // checked above
+        };
+        if (!std.meta.eql(found, field)) std.debug.panic(
+            "two reified types have the same type_hash: '{f}' field {d} is '{f}' {any}, expected '{f}' {any}",
+            .{ ty.fmt(zcu), i, found.name.fmt(ip), found, field.name.fmt(ip), field },
+        );
+    }
+}
 
 /// Identity of a generic instance before it exists (issue #8): the arguments that make up its
 /// intern-pool key, hashed as content.

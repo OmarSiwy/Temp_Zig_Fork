@@ -816,6 +816,8 @@ const compile_usage =
     \\  --debug-sema-stats           Print per-kind analysis counters after each update
     \\  --debug-parallel-update-min=[n]  Use analysis threads on a later incremental update
     \\                               only if at least n units are outdated (default 256)
+    \\  --debug-reify-hash-collide   Give all reified types the same hash, to test the check
+    \\                               that Debug compilers have against that
     \\
 ;
 
@@ -1268,6 +1270,12 @@ fn buildOutputType(
                         };
                     } else if (mem.eql(u8, arg, "--debug-sema-stats")) {
                         sema_config.stats = true;
+                    } else if (mem.eql(u8, arg, "--debug-reify-hash-collide")) {
+                        if (build_options.enable_debug_extensions and builtin.mode == .debug) {
+                            sema_config.reify_hash_collide = true;
+                        } else {
+                            warn("Zig was compiled without debug extensions or not in Debug mode. --debug-reify-hash-collide has no effect.", .{});
+                        }
                     } else if (mem.cutPrefix(u8, arg, "--name-hash-seed=")) |str| {
                         sema_config.name_hash_seed = std.fmt.parseUnsigned(u64, str, 10) catch |err| {
                             fatal("unable to parse --name-hash-seed {q}: {t}", .{ str, err });

@@ -31,3 +31,14 @@ Hello, World!
 #check stdout {
 Hello again, World!
 #}
+
+#write foo.zon {
+.{
+    .message = "Hello again, World!\n",
+    .c_number = 0,
+}
+#}
+#update "change only a field name in the ZON file"
+#check stdout {
+Hello again, World!
+#}

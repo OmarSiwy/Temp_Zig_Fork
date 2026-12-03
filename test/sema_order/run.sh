@@ -59,4 +59,34 @@ check_symbols() {
 for s in $(seq 2 16); do check_symbols --debug-sema-order=shuffle:$s; done
 for r in $(seq 1 6); do check_symbols -j4 --sema-threads=4; done
 if [ "$symbols_ok" -eq 1 ]; then echo "ok   symbol names"; fi
+
+# Reified types are found by a hash (issue #8). If two of them collide, a Debug compiler must panic
+# instead of making them one type. Without the collision each program must compile.
+# $1: name, $2: an expression for a type made from `names`.
+check_reify() {
+    cat >"$tmp/reify.zig" <<EOF
+fn T(comptime names: []const []const u8) type {
+    return $2;
+}
+comptime {
+    if (T(&.{ "ab", "c" }) == T(&.{ "a", "bc" })) @compileError("types with different fields are equal");
+}
+EOF
+    for order in default shuffle:1; do
+        "$zig" build-obj -fno-emit-bin --zig-lib-dir "$lib" --debug-sema-order=$order "$tmp/reify.zig" ||
+            { echo "FAIL reify $1: does not compile, order $order"; fail=1; return; }
+        "$zig" build-obj -fno-emit-bin --zig-lib-dir "$lib" --debug-sema-order=$order \
+            --debug-reify-hash-collide "$tmp/reify.zig" >"$tmp/reify.log" 2>&1 || true
+        if grep -q 'reify-hash-collide has no effect' "$tmp/reify.log"; then
+            echo "skip reify $1: not a Debug compiler"; return
+        elif ! grep -q "two reified types have the same type_hash: 'reify.T" "$tmp/reify.log"; then
+            echo "FAIL reify $1: collision not noticed, order $order"; head -3 "$tmp/reify.log"; fail=1; return
+        fi
+    done
+    echo "ok   reify $1"
+}
+check_reify enum '@Enum(u8, .exhaustive, names, &.{ 0, 1 })'
+check_reify struct '@Struct(.auto, null, names, &.{ u8, u8 }, &@splat(.{}))'
+check_reify union '@Union(.auto, null, names, &.{ u8, u8 }, &@splat(.{}))'
+check_reify "anonymous struct" '@TypeOf(.{ .names = names })'
 exit $fail
