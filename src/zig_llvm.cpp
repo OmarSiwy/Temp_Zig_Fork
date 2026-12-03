@@ -23,6 +23,7 @@
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
+#include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/InlineAsm.h>
@@ -34,8 +35,6 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/InitializePasses.h>
 #include <llvm/MC/TargetRegistry.h>
-#include <llvm/CodeGen/ParallelCG.h>
-#include <llvm/Config/llvm-config.h>
 #include <llvm/Passes/OptimizationLevel.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Passes/StandardInstrumentations.h>
@@ -45,6 +44,7 @@
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Process.h>
+#include <llvm/Support/ThreadPool.h>
 #include <llvm/Support/TimeProfiler.h>
 #include <llvm/Support/Timer.h>
 #include <llvm/Support/raw_ostream.h>
@@ -60,6 +60,7 @@
 #include <llvm/Transforms/Utils/AddDiscriminators.h>
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
 #include <llvm/Transforms/Utils/NameAnonGlobals.h>
+#include <llvm/Transforms/Utils/SplitModule.h>
 
 #include <lld/Common/Driver.h>
 
@@ -444,8 +445,8 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
 // Parallel LLVM code generation (issue #9, P8, release default). The module is optimized once,
 // whole, exactly as `ZigLLVMTargetMachineEmitToFile` does, so every cross-function optimization
 // stays available. Only then is it split, and the parts are compiled to machine code on parallel
-// threads, each with its own context and target machine (`llvm::splitCodeGen`). Internal symbols
-// referenced across parts are made external with hidden visibility, which is safe because the
+// threads, each with its own context and target machine. (LLVM 23 removed `llvm::splitCodeGen`, which
+// did this; `SplitModule` is still there.) Internal symbols referenced across parts are made external with hidden visibility, which is safe because the
 // caller only uses this for executables and shared libraries that Zig links itself.
 ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitSplit(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
     char **error_message, const ZigLLVMEmitOptions *options, const char *const *bin_filenames, size_t n)
@@ -464,9 +465,7 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitSplit(LLVMTargetMachineRef targ_machin
 
     // 2. One output stream per part.
     std::vector<std::unique_ptr<raw_fd_ostream>> streams;
-    std::vector<raw_pwrite_stream *> stream_ptrs;
     streams.reserve(n);
-    stream_ptrs.reserve(n);
     for (size_t i = 0; i < n; i += 1) {
         std::error_code EC;
         auto os = std::make_unique<raw_fd_ostream>(bin_filenames[i], EC, sys::fs::OF_None);
@@ -474,31 +473,68 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitSplit(LLVMTargetMachineRef targ_machin
             *error_message = strdup((const char *)StringRef(EC.message()).bytes_begin());
             return true;
         }
-        stream_ptrs.push_back(os.get());
         streams.push_back(std::move(os));
     }
 
-    // 3. Split and generate code in parallel. Each part gets a fresh target machine configured
-    // like the caller's.
-    TargetMachine &tm = *reinterpret_cast<TargetMachine*>(targ_machine_ref);
-    const Target &target = tm.getTarget();
-    auto factory = [&]() -> std::unique_ptr<TargetMachine> {
-        return std::unique_ptr<TargetMachine>(target.createTargetMachine(
-#if LLVM_VERSION_MAJOR >= 21
-            tm.getTargetTriple(),
-#else
-            tm.getTargetTriple().str(),
-#endif
-            tm.getTargetCPU(), tm.getTargetFeatureString(), tm.Options,
-            tm.getRelocationModel(), tm.getCodeModel(), tm.getOptLevel()));
-    };
-    splitCodeGen(*unwrap(module_ref), stream_ptrs, {}, factory, CodeGenFileType::ObjectFile,
-        /*PreserveLocals=*/false);
+    // LLVM's pass timers are global and not thread-safe. The report covers optimization only.
+    TimePassesIsEnabled = false;
 
+    // 3. `SplitModule` makes local symbols external. Zig's own names contain a dot, but the optimizer
+    // also creates locals named like C symbols (`str`), and unnamed ones. Those must not meet a symbol
+    // of the same name from another linker input. LLVM numbers duplicates.
+    Module &llvm_module = *unwrap(module_ref);
+    for (GlobalValue &gv : llvm_module.global_values()) {
+        if (gv.hasLocalLinkage() && !gv.getName().contains('.')) gv.setName(gv.getName() + ".zigpart");
+    }
+
+    // 4. Split, and generate code in parallel. A context belongs to one thread, so each part moves to
+    // its thread as bitcode. Each part gets a target machine configured like the caller's.
+    TargetMachine &tm = *reinterpret_cast<TargetMachine*>(targ_machine_ref);
+    std::vector<std::string> errors(n);
+    {
+        DefaultThreadPool pool(hardware_concurrency(n));
+        size_t next_part = 0;
+        SplitModule(llvm_module, n, [&](std::unique_ptr<Module> part) {
+            const size_t i = next_part++;
+            auto bitcode = std::make_shared<SmallString<0>>();
+            raw_svector_ostream bitcode_stream(*bitcode);
+            WriteBitcodeToFile(*part, bitcode_stream);
+            part.reset();
+
+            pool.async([&tm, &errors, &streams, i, bitcode = std::move(bitcode)] {
+                LLVMContext context;
+                auto parsed = parseBitcodeFile(MemoryBufferRef(*bitcode, "zigpart"), context);
+                if (!parsed) {
+                    errors[i] = toString(parsed.takeError());
+                    return;
+                }
+                std::unique_ptr<TargetMachine> part_tm(tm.getTarget().createTargetMachine(
+                    tm.getTargetTriple(), tm.getTargetCPU(), tm.getTargetFeatureString(), tm.Options,
+                    tm.getRelocationModel(), tm.getCodeModel(), tm.getOptLevel()));
+                // The only setting `ZigLLVMTargetMachineEmitToFile` makes that is not in `Options`.
+                part_tm->setO0WantsFastISel(tm.getO0WantsFastISel());
+
+                legacy::PassManager codegen_pm;
+                codegen_pm.add(createTargetTransformInfoWrapperPass(part_tm->getTargetIRAnalysis()));
+                if (part_tm->addPassesToEmitFile(codegen_pm, *streams[i], nullptr, CodeGenFileType::ObjectFile)) {
+                    errors[i] = "TargetMachine can't emit an object file";
+                    return;
+                }
+                codegen_pm.run(**parsed);
+            });
+        }, /*PreserveLocals=*/false);
+    } // Joins the threads.
+
+    for (const std::string &err : errors) {
+        if (!err.empty()) {
+            *error_message = strdup(err.c_str());
+            return true;
+        }
+    }
     for (auto &os : streams) {
         os->close();
         if (os->has_error()) {
-            *error_message = strdup((const char *)StringRef(os->error().message()).bytes_begin());
+            *error_message = strdup(os->error().message().c_str());
             os->clear_error();
             return true;
         }

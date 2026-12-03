@@ -261,13 +261,12 @@ pub fn loadGeneratedBitcode(
 
 pub const EmitOptions = struct {
     llvm_triple: [:0]const u8,
-    bin_path: ?[:0]const u8,
+    /// More than one path: after whole-module optimization, split the module this many ways and
+    /// generate the objects in parallel (issue #9). `asm_path` must be null in that case.
+    bin_paths: []const [:0]const u8,
     asm_path: ?[:0]const u8,
     opt_ir_path: ?[:0]const u8,
     opt_bc_path: ?[:0]const u8,
-    /// More than one path: after whole-module optimization, split the module this many ways and
-    /// generate the objects in parallel (issue #9). `bin_path` and `asm_path` must be null.
-    bin_parts: []const [:0]const u8 = &.{},
 };
 pub fn emit(
     comp: *Compilation,
@@ -279,7 +278,8 @@ pub fn emit(
     const target = comp.getTarget();
 
     const emit_asm_msg = options.asm_path orelse "(none)";
-    const emit_bin_msg = options.bin_path orelse "(none)";
+    const bin_path: ?[:0]const u8 = if (options.bin_paths.len == 1) options.bin_paths[0] else null;
+    const emit_bin_msg = if (options.bin_paths.len > 0) options.bin_paths[0] else "(none)";
     const opt_llvm_ir_msg = options.opt_ir_path orelse "(none)";
     const opt_llvm_bc_msg = options.opt_bc_path orelse "(none)";
     std.log.scoped(.codegen).debug("emit LLVM object asm={s} bin={s} ir={s} bc={s}", .{
@@ -361,7 +361,7 @@ pub fn emit(
         // though it's clearly not ready and produces multiple miscompilations in our std tests.
         .allow_machine_outliner = !target.cpu.arch.isRiscv(),
         .asm_filename = null,
-        .bin_filename = if (options.bin_path) |x| x.ptr else null,
+        .bin_filename = if (bin_path) |x| x.ptr else null,
         .llvm_ir_filename = if (options.opt_ir_path) |x| x.ptr else null,
         .bitcode_filename = if (options.opt_bc_path) |x| x.ptr else null,
         .llvm_ir_out = if (log_opt_llvm_ir) &llvm_ir_c_str else null,
@@ -394,7 +394,7 @@ pub fn emit(
             .CollectControlFlow = false,
         },
     };
-    if (options.asm_path != null and options.bin_path != null) {
+    if (options.asm_path != null and bin_path != null) {
         if (target_machine.emitToFile(module, &error_message, &lowered_options)) {
             return diags.fail("LLVM failed to emit bin={s} ir={s}: {s}", .{
                 emit_bin_msg, opt_llvm_ir_msg, error_message,
@@ -407,11 +407,11 @@ pub fn emit(
     }
     if (comp.time_report) |_| lowered_options.time_report_out = &time_report_c_str;
     lowered_options.asm_filename = if (options.asm_path) |x| x.ptr else null;
-    if (options.bin_parts.len > 1) {
-        assert(options.bin_path == null and options.asm_path == null);
-        const paths = try comp.gpa.alloc([*:0]const u8, options.bin_parts.len);
+    if (options.bin_paths.len > 1) {
+        assert(options.asm_path == null); // `Compilation.llvmPartCount`
+        const paths = try comp.gpa.alloc([*:0]const u8, options.bin_paths.len);
         defer comp.gpa.free(paths);
-        for (paths, options.bin_parts) |*dst, src| dst.* = src.ptr;
+        for (paths, options.bin_paths) |*dst, src| dst.* = src.ptr;
         if (target_machine.emitSplit(module, &error_message, &lowered_options, paths.ptr, paths.len)) {
             defer bindings.disposeMessage(error_message);
             return diags.fail("LLVM failed to emit {d} parts ir={s} bc={s}: {s}", .{

@@ -947,6 +947,9 @@ fn buildOutputType(
         sema_config.threads = std.fmt.parseUnsigned(u32, str, 10) catch 1;
         if (sema_config.threads < 1) sema_config.threads = 1;
     }
+    if (environ_map.get("ZIG_LLVM_PARTS")) |str| {
+        llvm_parts = @max(1, std.fmt.parseUnsigned(u32, str, 10) catch 1);
+    }
     if (environ_map.get("ZIG_SEMA_PARALLEL_UPDATE_MIN")) |str| {
         sema_config.parallel_update_min = std.fmt.parseUnsigned(u32, str, 10) catch 256;
     }

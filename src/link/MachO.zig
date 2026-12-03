@@ -538,12 +538,7 @@ fn dumpArgv(self: *MachO, comp: *Compilation) !void {
 
     const directory = self.base.emit.root_dir;
     const full_out_path = try directory.join(arena, &[_][]const u8{self.base.emit.sub_path});
-    const zcu_obj_path: ?[]const u8 = p: {
-        const zcu = comp.zcu orelse break :p null;
-        const basename = zcu.llvm_object_basename orelse break :p null;
-        const p = try comp.resolveEmitPathFlush(arena, .temp, basename);
-        break :p try p.toString(arena);
-    };
+    const zcu_obj_paths = try comp.zcuObjectPaths(arena);
 
     var argv: std.ArrayList([]const u8) = .empty;
 
@@ -571,8 +566,8 @@ fn dumpArgv(self: *MachO, comp: *Compilation) !void {
             try argv.append(arena, try c_object.status.success.object_path.toString(arena));
         }
 
-        if (zcu_obj_path) |p| {
-            try argv.append(arena, p);
+        for (zcu_obj_paths) |p| {
+            try argv.append(arena, try p.toString(arena));
         }
     } else {
         if (!self.base.isStatic()) {
@@ -666,8 +661,8 @@ fn dumpArgv(self: *MachO, comp: *Compilation) !void {
             try argv.append(arena, try c_object.status.success.object_path.toString(arena));
         }
 
-        if (zcu_obj_path) |p| {
-            try argv.append(arena, p);
+        for (zcu_obj_paths) |p| {
+            try argv.append(arena, try p.toString(arena));
         }
 
         if (comp.config.any_sanitize_thread) {

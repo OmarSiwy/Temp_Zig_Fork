@@ -2665,6 +2665,26 @@ pub fn llvmPartCount(comp: *const Compilation, zcu: *const Zcu) u32 {
     return @min(comp.llvm_parts, max_llvm_parts);
 }
 
+/// The object files LLVM writes for the ZCU, which every linker that consumes LLVM output takes as
+/// inputs. One path, unless `llvmPartCount` says the code generation is split. Empty if there is no
+/// ZCU, or if LLVM emits no object for it.
+pub fn zcuObjectPaths(comp: *const Compilation, arena: Allocator) Allocator.Error![]const Cache.Path {
+    const zcu = comp.zcu orelse return &.{};
+    const basename = zcu.llvm_object_basename orelse return &.{};
+    const base = try comp.resolveEmitPathFlush(arena, .temp, basename);
+    const paths = try arena.alloc(Cache.Path, comp.llvmPartCount(zcu));
+    assert(paths.len >= 1);
+    if (paths.len == 1) {
+        paths[0] = base;
+        return paths;
+    }
+    for (paths, 0..) |*path, part| path.* = .{
+        .root_dir = base.root_dir,
+        .sub_path = try arena.print("{s}.part{d}.o", .{ base.sub_path, part }),
+    };
+    return paths;
+}
+
 /// Cap on LLVM parts: each holds its own LLVM context and target machine while it runs.
 pub const max_llvm_parts = 16;
 
@@ -3233,7 +3253,7 @@ fn resolveEmitPath(comp: *Compilation, path: []const u8) Cache.Path {
 /// If `kind == .temp`, then the returned path will be in a temporary or cache directory. This is
 /// useful for intermediate files, such as the ZCU object file emitted by the LLVM backend.
 pub fn resolveEmitPathFlush(
-    comp: *Compilation,
+    comp: *const Compilation,
     arena: Allocator,
     kind: enum { temp, artifact },
     path: []const u8,
@@ -3332,33 +3352,15 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             gpa.free(llvm_bitcode);
             llvm_bitcode = &.{};
 
-            const zcu_obj_path: ?Cache.Path = if (zcu.llvm_object_basename) |basename| path: {
-                break :path try comp.resolveEmitPathFlush(arena, .temp, basename);
-            } else null;
-
             // With `-fllvm-parts` (issue #9): one object per part, generated in parallel after
-            // whole-module optimization. Part paths are the object path plus ".partK.o".
-            const part_count = comp.llvmPartCount(zcu);
-            const part_paths: []Cache.Path = if (part_count > 1 and zcu_obj_path != null) paths: {
-                const base = zcu_obj_path.?;
-                const paths = try arena.alloc(Cache.Path, part_count);
-                for (paths, 0..) |*p, k| p.* = .{
-                    .root_dir = base.root_dir,
-                    .sub_path = try std.fmt.allocPrint(arena, "{s}.part{d}.o", .{ base.sub_path, k }),
-                };
-                break :paths paths;
-            } else &.{};
-            const part_path_strs = try arena.alloc([:0]const u8, part_paths.len);
-            for (part_path_strs, part_paths) |*dst, p| dst.* = try p.toStringZ(arena);
+            // whole-module optimization.
+            const zcu_obj_paths = try comp.zcuObjectPaths(arena);
+            const zcu_obj_path_strs = try arena.alloc([:0]const u8, zcu_obj_paths.len);
+            for (zcu_obj_path_strs, zcu_obj_paths) |*dst, path| dst.* = try path.toStringZ(arena);
 
             libllvm.emit(comp, llvm_context, llvm_module, .{
                 .llvm_triple = llvm_triple,
-                .bin_parts = part_path_strs,
-                .bin_path = p: {
-                    if (part_paths.len > 1) break :p null;
-                    const p = zcu_obj_path orelse break :p null;
-                    break :p try p.toStringZ(arena);
-                },
+                .bin_paths = zcu_obj_path_strs,
                 .asm_path = p: {
                     const raw = comp.emit_asm orelse break :p null;
                     const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
@@ -3379,11 +3381,9 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 else => |e| return e,
             };
 
-            if (zcu_obj_path) |path| {
+            if (zcu_obj_paths.len > 0) {
                 // Tell the linker backend about the ZCU object(s) emitted by LLVM.
-                if (part_paths.len > 1) {
-                    for (part_paths) |part| link.doPrelinkTask(comp, .{ .load_object = part });
-                } else link.doPrelinkTask(comp, .{ .load_object = path });
+                for (zcu_obj_paths) |path| link.doPrelinkTask(comp, .{ .load_object = path });
                 // `link.Queue` has not called `prelink` because it knew we would want to send that
                 // final link input. It is *our* responsibility to call `prelink` now we're done.
                 comp.bin_file.?.prelink() catch |err| switch (err) {
