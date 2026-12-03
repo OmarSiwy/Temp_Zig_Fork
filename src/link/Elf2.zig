@@ -12530,6 +12530,8 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     }
 
     try elf.flushFiles();
+    // Before `prepareDynamic`, whose size depends on what the tables need.
+    if (elf.reproducibleDynamic()) try elf.rebuildDynamic(arena);
     try elf.prepareDynamic();
     const reproducible = if (comp.zcu) |zcu| zcu.sema.reproducible() else false;
     if (reproducible) try elf.canonicalize(arena, comp.zcu.?);
@@ -12629,6 +12631,162 @@ fn reproducibleDynamic(elf: *const Elf) bool {
     const zcu = comp.zcu orelse return false;
     // An explicit `-freproducible` with one thread is accepted for every output, covered or not.
     return zcu.sema.reproducible() and Zcu.SemaParallel.reproducibleSupported(&comp.config, .elf);
+}
+
+/// Sets the size of a section whose table is about to be written again, and zeroes the rest of its
+/// node, so that the padding after the new table holds nothing of the old one.
+fn resetSectionSize(elf: *Elf, shndx: Section.Index, size: u64) void {
+    switch (elf.shdrPtr(shndx)) {
+        inline else => |shdr| elf.targetStore(&shdr.size, @intCast(size)),
+    }
+    @memset(shndx.node(elf).slice(&elf.mf)[@intCast(size)..], 0);
+}
+
+/// Puts the tables of dynamic linking back to how `initHeaders` left them, and forgets every index
+/// into them. `.dynstr` and `.bss` go back to `prelink_mark` instead: link inputs hold offsets into
+/// them, and what they held at that point is the same on every run.
+fn resetDynamicTables(elf: *Elf) Error!void {
+    const mark = elf.prelink_mark.?;
+    const plt = elf.targetPltInfo();
+
+    // `.dynsym`, `.gnu.version` and `.hash`: the null symbol.
+    for (elf.globals.items) |*global| {
+        global.status.owns_dynsym = false;
+        // While these are clear, `updateDynamicTargetRelocs` does nothing. `updateDynamicReloc` sets
+        // them again when `rebuildDynamic` gives each relocation its entry back.
+        global.status.any_static_target_relocs = false;
+        global.status.any_static_relative_target_relocs = false;
+        global.status.any_dynamic_target_relocs = false;
+        global.dynsym_index = 0;
+    }
+    elf.versioned_dynsym_owners.clearRetainingCapacity();
+    switch (elf.identClass()) {
+        .NONE, _ => unreachable,
+        inline else => |class| elf.resetSectionSize(elf.shndx.dynsym, @sizeOf(class.ElfN().Sym)),
+    }
+    elf.resetSectionSize(elf.shndx.gnu_version, @sizeOf(std.elf.Versym));
+    switch (elf.targetDynsymHashInfo()) {
+        inline else => |info| {
+            const hash_slice: []align(@sizeOf(info.Int())) u8 = @alignCast(elf.shndx.hash.node(elf).slice(&elf.mf));
+            const header: *info.Header() = @ptrCast(hash_slice[0..@sizeOf(info.Header())]);
+            header.* = .{ .nbucket = 8, .nchain = 1 };
+            if (elf.targetEndian() != std.lang.Endian.native) {
+                std.mem.byteSwap(info.Header(), header);
+            }
+            @memset(hash_slice[@sizeOf(info.Header())..], 0);
+            switch (elf.shdrPtr(elf.shndx.hash)) {
+                inline else => |shdr| elf.targetStore(
+                    &shdr.size,
+                    @sizeOf(info.Header()) + @sizeOf(info.Int()) * (8 + 1),
+                ),
+            }
+        },
+    }
+
+    // `.gnu.version_d`: the base version. `.gnu.version_r`: empty.
+    switch (elf.shdrPtr(elf.shndx.gnu_version_d)) {
+        inline else => |shdr| elf.targetStore(&shdr.info, 1),
+    }
+    elf.resetSectionSize(elf.shndx.gnu_version_d, @sizeOf(VerdefEntry));
+    elf.targetStore(&elf.verdefSlice()[0].def.next, 0);
+    elf.verdef.clearRetainingCapacity();
+    switch (elf.shdrPtr(elf.shndx.gnu_version_r)) {
+        inline else => |shdr| elf.targetStore(&shdr.info, 0),
+    }
+    elf.resetSectionSize(elf.shndx.gnu_version_r, 0);
+    elf.verneed.clearRetainingCapacity();
+    elf.last_verneed_file_index = 0;
+    elf.next_version_id = 2;
+
+    // `.rela.plt`: empty. `.plt` and `.got.plt`: their header entries. `.plt.sec`: empty.
+    elf.plt.clearRetainingCapacity();
+    elf.resetSectionSize(elf.shndx.rela_plt, 0);
+    elf.shndx.rela_plt.ptr(elf).rela.free_head = .none;
+    elf.resetSectionSize(elf.shndx.plt, @as(u64, plt.entry_size) * plt.header_entries);
+    if (plt.got_plt) |got_plt| {
+        elf.resetSectionSize(elf.shndx.got_plt, got_plt.header_entries * elf.targetPtrSize());
+    }
+    if (plt.plt_sec != null) {
+        elf.resetSectionSize(elf.shndx.plt_sec, 0);
+        // The header of this section takes the size of its node whenever `idle` finds the node
+        // resized, and the size of its entries otherwise. Make it the former on every run.
+        try elf.shndx.plt_sec.node(elf).resized(elf.base.comp.gpa, &elf.mf);
+    }
+
+    // `.rela.dyn`: empty.
+    for (elf.relocs.items) |*reloc| {
+        if (!reloc.bits.deleted) reloc.rela_index = .none;
+    }
+    @memset(elf.got.values(), .none);
+    elf.copied_globals.clearRetainingCapacity();
+    elf.textrel_count = 0;
+    elf.resetSectionSize(elf.shndx.rela_dyn, 0);
+    elf.shndx.rela_dyn.ptr(elf).rela.free_head = .none;
+
+    const dynstr = Section.Merge.Index.dynstr.ptr(elf);
+    assert(dynstr.free_list.items.len == 1); // every string has alignment 1, which leaves no gaps
+    assert(dynstr.free_list.items[0] >= mark.dynstr_end);
+    dynstr.entry_map.shrinkRetainingCapacity(mark.dynstr_len);
+    dynstr.free_list.items[0] = mark.dynstr_end;
+    @memset(dynstr.node.slice(&elf.mf)[mark.dynstr_end..], 0);
+    try dynstr.node.resized(elf.base.comp.gpa, &elf.mf);
+
+    // Since the mark, only copy relocations took space in `.bss`.
+    switch (elf.shdrPtr(elf.shndx.bss)) {
+        inline else => |shdr| elf.targetStore(&shdr.size, @intCast(mark.bss_size)),
+    }
+}
+
+/// Builds the tables of dynamic linking again, from the final state of every symbol and relocation
+/// and in the order of symbol names (fork issue #12, E6).
+///
+/// Sorting these tables would not do: their sizes and contents record what was added and removed
+/// on the way (HANDOFF.md, E6). A symbol that is first found in a shared object and later defined
+/// by the ZCU leaves behind a free `.rela.dyn` entry, a dead PLT slot, a name in `.dynstr` and a
+/// version number, and whether it does depends on which link task came first. So the tables are
+/// emptied, and the functions that keep them up to date in every link fill them once more. Those
+/// functions know every index that points into a table, and without removals none of them leaves
+/// a free entry.
+///
+/// Called at flush, before the layout is fixed. `sortDynamic` puts `.rela.dyn` in order afterwards.
+fn rebuildDynamic(elf: *Elf, arena: std.mem.Allocator) Error!void {
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    try elf.resetDynamicTables();
+
+    // Raw names, which include the version, are unique among globals.
+    const names = try arena.alloc([]const u8, elf.globals.items.len);
+    const order = try arena.alloc(u32, names.len);
+    for (names, order, 0..) |*name, *index, i| {
+        const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+        name.* = gsi.rawName(elf).slice(elf);
+        index.* = @intCast(i);
+    }
+    std.mem.sort(u32, order, @as([]const []const u8, names), struct {
+        fn lessThan(ctx: []const []const u8, a: u32, b: u32) bool {
+            return std.mem.lessThan(u8, ctx[a], ctx[b]);
+        }
+    }.lessThan);
+    for (order) |index| {
+        // At most one copy relocation, and four GOT entries each for the symbol and its alias.
+        try elf.shndx.rela_dyn.relaEnsureAdditionalCapacity(elf, 9);
+        try elf.updateGlobalDynamic(@fromBackingInt(index), true);
+    }
+
+    for (0..elf.relocs.items.len) |index| {
+        const ri: Reloc.Index = @fromBackingInt(@intCast(index));
+        if (ri.ptr(elf).bits.deleted) continue;
+        try ri.updateDynamicReloc(elf);
+        ri.ptr(elf).apply(elf);
+    }
+
+    try elf.shndx.rela_dyn.relaEnsureAdditionalCapacity(elf, elf.got.count());
+    for (0..elf.got.count()) |got_index| elf.updateGotEntry(got_index);
+
+    assert(elf.shndx.rela_dyn.ptr(elf).rela.free_head == .none);
+    assert(elf.shndx.rela_plt.ptr(elf).rela.free_head == .none);
+    assert(elf.shndx.rela_plt.size(elf) == elf.plt.count() * elf.shndx.rela_plt.entsize(elf));
 }
 
 /// Puts the layout of the file into an order which does not depend on the order in which link tasks
