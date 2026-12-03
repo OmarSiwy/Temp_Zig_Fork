@@ -1,0 +1,4 @@
+error: dependency loop with length 2
+    state.zig:2:27: note: type 'state.B' depends on type 'state.A' for field declared here
+    state.zig:1:27: note: type 'state.A' depends on type 'state.B' for field declared here
+    note: eliminate any one of these dependencies to break the loop

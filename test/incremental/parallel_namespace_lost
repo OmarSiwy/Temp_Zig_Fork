@@ -1,0 +1,107 @@
+# {
+Namespace race, with a struct that no longer exists. Changing the number of fields of `S` makes the
+compiler drop the old type and create a new one. The 512 old instances of `read` are still analyzed
+once more, and all of them look `base` up in the namespace of the dropped struct.
+
+Race: the scan of that namespace fails, and the next waiting thread retries it. If a thread saved
+the "being scanned" marker as the old generation (`ensureNamespaceUpToDate`), it puts the marker back
+when its own scan fails, and every later lookup in that namespace waits forever. The symptom is a
+compiler that hangs, not wrong output.
+
+read(S, i) = base + i for i in 0..512, so the output is 130816 + 512 * base.
+#}
+#require incremental
+#skip x86_64-linux-none-baseline-incremental-llvm-debug
+
+#zig build-exe {
+--name test
+-Mroot=test.zig
+#}
+
+#write test.zig {
+const S = @import("s.zig").S;
+fn read(comptime T: type, comptime i: u32) u32 {
+    return T.base + i;
+}
+fn readBlock(comptime b: u32) u32 {
+    var sum: u32 = 0;
+    inline for (0..64) |i| sum += read(S, b * 64 + i);
+    return sum;
+}
+pub fn main() !void {
+    var sum: u32 = 0;
+    inline for (0..8) |b| sum += readBlock(b);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{sum});
+}
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+#}
+#write s.zig {
+pub const S = struct {
+    x: u8,
+    pub const base: u32 = 1;
+};
+#}
+#update
+#check stdout {
+131328
+#}
+
+#write s.zig {
+pub const S = struct {
+    x: u8,
+    y: u8,
+    pub const base: u32 = 2;
+};
+#}
+#update "add a field, round 1"
+#check stdout {
+131840
+#}
+
+#write s.zig {
+pub const S = struct {
+    x: u8,
+    pub const base: u32 = 3;
+};
+#}
+#update "remove the field, round 1"
+#check stdout {
+132352
+#}
+
+#write s.zig {
+pub const S = struct {
+    x: u8,
+    y: u8,
+    pub const base: u32 = 4;
+};
+#}
+#update "add a field, round 2"
+#check stdout {
+132864
+#}
+
+#write s.zig {
+pub const S = struct {
+    x: u8,
+    pub const base: u32 = 5;
+};
+#}
+#update "remove the field, round 2"
+#check stdout {
+133376
+#}
+
+#write s.zig {
+pub const S = struct {
+    x: u8,
+    y: u8,
+    pub const base: u32 = 6;
+};
+#}
+#update "add a field, round 3"
+#check stdout {
+133888
+#}
