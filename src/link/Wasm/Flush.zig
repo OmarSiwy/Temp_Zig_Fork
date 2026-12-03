@@ -8,6 +8,7 @@ const Zcu = @import("../../Zcu.zig");
 const Alignment = Wasm.Alignment;
 const String = Wasm.String;
 const InternPool = @import("../../InternPool.zig");
+const link = @import("../../link.zig");
 const Mir = @import("../../codegen/wasm/Mir.zig");
 
 const build_options = @import("build_options");
@@ -1550,8 +1551,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         symbol_count += 1;
                     }
                     for (wasm.datas.keys()) |resolution| {
-                        var buf: [32]u8 = undefined;
-                        const name = resolution.name(wasm, &buf);
+                        var buf: link.MadeUpNameBuffer = undefined;
+                        const name = try resolution.name(wasm, &buf);
                         try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.data));
                         const flags = resolution.flags(wasm);
                         assert(!flags.undefined);
@@ -1598,8 +1599,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         symbol_count += 1;
                     }
                     for (wasm.globals.keys(), f.global_imports.entries.len..) |resolution, global_index| {
-                        var buf: [32]u8 = undefined;
-                        const name = resolution.name(wasm, &buf).?;
+                        var buf: link.MadeUpNameBuffer = undefined;
+                        const name = (try resolution.name(wasm, &buf)).?;
                         try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.global));
                         const flags = resolution.flags(wasm);
                         assert(!flags.undefined);
@@ -1829,8 +1830,8 @@ fn emitNameSection(
             try binary_bytes.appendSlice(gpa, name);
         }
         for (wasm.globals.keys(), f.global_imports.entries.len..) |resolution, global_index| {
-            var buf: [32]u8 = undefined;
-            const name = resolution.name(wasm, &buf).?;
+            var buf: link.MadeUpNameBuffer = undefined;
+            const name = (try resolution.name(wasm, &buf)).?;
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(global_index)));
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
             try binary_bytes.appendSlice(gpa, name);

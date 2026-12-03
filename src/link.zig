@@ -413,6 +413,58 @@ pub const SortKey = struct {
     }
 };
 
+/// Room for any name written by `uavName` or `lazyName`.
+pub const MadeUpNameBuffer = ["__lazy_const_data_".len + 16 + "_g4294967295".len]u8;
+
+/// Symbol name for an anonymous constant (issue #8). Upstream numbers them; `number` is what the
+/// calling linker uses. That number depends on analysis order, so with `order_independent` the name
+/// has the constant's content identity instead. Call it once per symbol, not per reference.
+pub fn uavName(
+    zcu: *Zcu,
+    buf: *MadeUpNameBuffer,
+    number: u32,
+    val: InternPool.Index,
+) Allocator.Error![]const u8 {
+    return madeUpName(zcu, buf, .uav, number, val);
+}
+
+/// Like `uavName`, for a lazy symbol.
+pub fn lazyName(
+    zcu: *Zcu,
+    buf: *MadeUpNameBuffer,
+    number: u32,
+    lazy: File.LazySymbol,
+) Allocator.Error![]const u8 {
+    return madeUpName(zcu, buf, switch (lazy.kind) {
+        .code => .lazy_code,
+        .const_data => .lazy_const_data,
+    }, number, lazy.ty);
+}
+
+fn madeUpName(
+    zcu: *Zcu,
+    buf: *MadeUpNameBuffer,
+    kind: Zcu.NameClashTable.Key.Kind,
+    number: u32,
+    owner: InternPool.Index,
+) Allocator.Error![]const u8 {
+    const prefix = kind.prefix();
+    if (!zcu.sema.order_independent) {
+        return mem.print(buf, "{s}{d}", .{ prefix, number }) catch unreachable;
+    }
+    const gpa = zcu.comp.gpa;
+    const io = zcu.comp.io;
+    const clashes = &zcu.intern_pool.name_clashes;
+    const id = try Zcu.Identity.ofValueInLinker(zcu, owner);
+    switch (try clashes.claim(gpa, io, .{ .kind = kind, .id = id }, owner)) {
+        .keep => return mem.print(buf, "{s}{x:0>16}", .{ prefix, id }) catch unreachable,
+        .rename => {
+            assert(try clashes.claim(gpa, io, .{ .kind = kind, .renamed = true, .id = id }, owner) == .keep);
+            return mem.print(buf, "{s}{x:0>16}_g{d}", .{ prefix, id, clashes.update }) catch unreachable;
+        },
+    }
+}
+
 pub const File = struct {
     tag: Tag,
 
