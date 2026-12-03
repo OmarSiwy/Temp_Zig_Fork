@@ -46,17 +46,17 @@ pub const Config = struct {
     reify_hash_collide: bool = false,
 };
 
-/// One switch per output path whose fixed order was written but has never been run (#12). Each is
-/// off, so that only `-ofmt=c` is reproducible, as before. Turn one on after its check passes.
+/// One switch per output path with a fixed order (#12). Turn one off if its check fails.
+/// `-fno-reproducible` does the same for one build.
 pub const reproducible_enabled = struct {
     /// The LLVM backend, linked by LLD (ELF, COFF, Wasm) or by the old Mach-O linker. Rests on
     /// every LLVM part being sorted before it is compiled (`ZigLLVMLinkParts`, `sortModule`).
     /// Checks: `test/llvm_parts/run.sh` ("same bytes on every run"), `ci/macho-repro.sh`.
-    pub const llvm = false;
+    pub const llvm = true;
     /// A self-hosted backend with the new ELF linker, for a static, stripped, non-PIE executable.
     /// Rests on `Elf2.canonicalize`, `Elf2.sortSymtab`, `Elf2.sortShdrs` and the held link inputs
     /// of `link.Queue`. Check: `test/elf_repro/run.sh`.
-    pub const elf2_static = false;
+    pub const elf2_static = true;
 };
 
 /// Whether this configuration can put its output into an order that does not depend on thread
