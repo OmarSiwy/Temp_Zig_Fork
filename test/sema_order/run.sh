@@ -3,6 +3,8 @@
 #
 # For each example, the compiler's output (errors and @compileLog text, line:column removed) must
 # be the same under 16 shuffled analysis orders and under 6 runs with 4 analysis threads.
+# If it compiles with default settings, it must compile under every order as well: comparing the
+# orders only with each other misses a mistake that all of them make.
 # With default settings the output must match a reference compiler, if one is given.
 #
 # Usage: test/sema_order/run.sh <zig> [reference-zig]
@@ -27,7 +29,14 @@ for f in "$dir"/*.zig; do
         for r in $(seq 1 6); do out "$zig" build-obj -fno-emit-bin --zig-lib-dir "$lib" -j4 --sema-threads=4 "$f"; done
     )
     n=$(echo "$results" | sort -u | wc -l)
-    if [ "$n" -ne 1 ]; then echo "FAIL $name: $n different outputs"; fail=1; else echo "ok   $name"; fi
+    if [ "$n" -ne 1 ]; then
+        echo "FAIL $name: $n different outputs"; fail=1
+    elif "$zig" build-obj -fno-emit-bin --zig-lib-dir "$lib" "$f" >/dev/null 2>&1 &&
+        ! "$zig" build-obj -fno-emit-bin --zig-lib-dir "$lib" --debug-sema-order=shuffle:1 "$f" >/dev/null 2>&1; then
+        echo "FAIL $name: compiles with default settings, but not under another order"; fail=1
+    else
+        echo "ok   $name"
+    fi
 done
 
 # Symbol names (issue #8), from the self-hosted ELF linker: same set for every order.
