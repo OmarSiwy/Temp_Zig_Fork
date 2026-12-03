@@ -1256,7 +1256,7 @@ pub fn ensureMemoizedStateUpToDate(
     const any_changed: bool, const new_failed: bool = if (pt.analyzeMemoizedState(stage, reason)) |any_changed|
         .{ any_changed or prev_failed, false }
     else |err| switch (err) {
-        error.AlreadyReported => .{ !prev_failed, true },
+        error.AlreadyReported => .{ Zcu.SemaParallel.failureInvalidates(pt, prev_failed), true },
         error.OutOfMemory => {
             // TODO: same as for `ensureComptimeUnitUpToDate` etc
             return error.OutOfMemory;
@@ -1798,7 +1798,7 @@ pub fn ensureNavValUpToDate(
             false,
         };
     } else |err| switch (err) {
-        error.AlreadyReported => .{ !prev_failed, true },
+        error.AlreadyReported => .{ Zcu.SemaParallel.failureInvalidates(pt, prev_failed), true },
         error.OutOfMemory => {
             // TODO: it's unclear how to gracefully handle this.
             // To report the error cleanly, we need to add a message to `failed_analysis` and a
@@ -2158,10 +2158,13 @@ pub fn ensureNavTypeUpToDate(
     // carefully choosing which units to re-analyze. See `Zcu.findOutdatedToAnalyze`.
 
     const was_outdated = zcu.clearOutdatedState(anal_unit);
+    // Read this before `decide` releases the claim lock. Afterwards another thread which is analyzing
+    // the value sees that this thread owns the type, leaves it alone, and overwrites the `Nav`; the
+    // comparison with last update's type would then compare the new type with itself (issue #10).
+    const nav = ip.getNav(nav_id);
     try begin.decide(was_outdated);
     var unit_failed = true;
     defer begin.end(unit_failed);
-    const nav = ip.getNav(nav_id);
 
     const prev_failed = Zcu.SemaParallel.unitFailed(zcu, anal_unit);
 
@@ -2170,7 +2173,7 @@ pub fn ensureNavTypeUpToDate(
     } else {
         // We can trust the current information about this unit.
         if (prev_failed) return error.AnalysisFail;
-        assert(nav.resolved != null);
+        assert(ip.getNav(nav_id).resolved != null);
         unit_failed = false;
         return;
     }
@@ -2184,14 +2187,14 @@ pub fn ensureNavTypeUpToDate(
     const unit_tracking = zcu.trackUnitSema(pt.tid, nav.fqn.toSlice(ip), nav.srcInst(ip));
     defer unit_tracking.end(zcu);
 
-    const invalidate_type: bool, const new_failed: bool = if (pt.analyzeNavType(nav_id, reason)) |result| res: {
+    const invalidate_type: bool, const new_failed: bool = if (pt.analyzeNavType(nav_id, nav, reason)) |result| res: {
         break :res .{
             // If the unit has gone from failed to success, we still need to invalidate the dependencies.
             result.type_changed or prev_failed,
             false,
         };
     } else |err| switch (err) {
-        error.AlreadyReported => .{ !prev_failed, true },
+        error.AlreadyReported => .{ Zcu.SemaParallel.failureInvalidates(pt, prev_failed), true },
         error.OutOfMemory => {
             // TODO: it's unclear how to gracefully handle this.
             // To report the error cleanly, we need to add a message to `failed_analysis` and a
@@ -2227,6 +2230,8 @@ pub fn ensureNavTypeUpToDate(
 fn analyzeNavType(
     pt: Zcu.PerThread,
     nav_id: InternPool.Nav.Index,
+    /// The state of the `Nav` before this unit was claimed.
+    old_nav: InternPool.Nav,
     reason: ?*const Zcu.DependencyReason,
 ) Zcu.CompileError!struct { type_changed: bool } {
     const zcu = pt.zcu;
@@ -2236,7 +2241,6 @@ fn analyzeNavType(
     const ip = &zcu.intern_pool;
 
     const anal_unit: AnalUnit = .wrap(.{ .nav_ty = nav_id });
-    const old_nav = ip.getNav(nav_id);
 
     log.debug("analyzeNavType {f}", .{zcu.fmtAnalUnit(anal_unit)});
 
@@ -2452,7 +2456,7 @@ pub fn ensureFuncBodyUpToDate(
         // We consider the IES to be outdated if the function previously succeeded analysis; in this case,
         // we need to re-analyze dependants to ensure they hit a transitive error here, rather than reporting
         // a different error later (which may now be invalid).
-        error.AlreadyReported => .{ !prev_failed, true },
+        error.AlreadyReported => .{ Zcu.SemaParallel.failureInvalidates(pt, prev_failed), true },
         error.OutOfMemory => {
             // TODO: it's unclear how to gracefully handle this.
             // To report the error cleanly, we need to add a message to `failed_analysis` and a
@@ -3302,6 +3306,8 @@ pub fn scanNamespace(
         const zir_index = ip.getNav(nav).analysis.?.zir_index;
         existing_by_inst.putAssumeCapacityNoClobber(zir_index, .wrap(.{ .nav_val = nav }));
         // This test will be re-added to `test_functions` later on if it's still alive. Remove it for now.
+        Zcu.SemaParallel.lockSide(zcu);
+        defer Zcu.SemaParallel.unlockSide(zcu);
         _ = zcu.test_functions.swapRemove(nav);
     }
 
@@ -4578,11 +4584,10 @@ pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace
 
     // Several threads can find the same outdated namespace; one scans, the others wait (#10).
     if (@atomicLoad(u32, &namespace.generation, .acquire) == zcu.generation) return;
-    const old_generation = namespace.generation;
-    switch (Zcu.SemaParallel.beginScan(zcu, &namespace.generation)) {
+    const old_generation = switch (Zcu.SemaParallel.beginScan(zcu, &namespace.generation)) {
         .up_to_date => return,
-        .mine => {},
-    }
+        .mine => |old| old,
+    };
     var new_generation = old_generation;
     defer Zcu.SemaParallel.endScan(zcu, &namespace.generation, new_generation);
 

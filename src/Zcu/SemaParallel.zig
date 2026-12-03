@@ -320,6 +320,13 @@ pub fn isDeferring(pt: Zcu.PerThread) bool {
     return thread(pt.zcu, pt.tid).deferring;
 }
 
+/// Whether units that depend on a unit which just failed must be analyzed again. Normally that is so
+/// if it did not fail last time. A deferred unit has not settled anything: its dependents must run
+/// again, reach it, and be deferred too, so that the serial tail repairs all of them (#10).
+pub fn failureInvalidates(pt: Zcu.PerThread, prev_failed: bool) bool {
+    return !prev_failed or isDeferring(pt);
+}
+
 /// Marks the unit on top of this thread's stack, and every unit below it, for a retry in the
 /// serial tail. Returns `error.AnalysisFail` so the existing failure path unwinds the stack.
 pub fn deferTop(pt: Zcu.PerThread) error{AnalysisFail} {
@@ -726,7 +733,11 @@ fn workerLoop(pt: Zcu.PerThread, run: UnitRunner) void {
 /// Marker stored in `Namespace.generation` while one thread re-scans the namespace.
 pub const generation_scanning = std.math.maxInt(u32);
 
-pub const ScanStart = enum { up_to_date, mine };
+pub const ScanStart = union(enum) {
+    up_to_date,
+    /// The generation this scan replaces, to pass to `endScan` if it fails.
+    mine: u32,
+};
 
 /// Decides who re-scans an outdated namespace. Returns `.mine` to exactly one caller, which must
 /// call `endScan`. Other callers wait until that scan ends, then see `.up_to_date`.
@@ -737,7 +748,7 @@ pub fn beginScan(zcu: *Zcu, generation: *u32) ScanStart {
         const g = @atomicLoad(u32, generation, .acquire);
         if (g == zcu.generation) return .up_to_date;
         if (g != generation_scanning) {
-            if (@cmpxchgStrong(u32, generation, g, generation_scanning, .acq_rel, .acquire) == null) return .mine;
+            if (@cmpxchgStrong(u32, generation, g, generation_scanning, .acq_rel, .acquire) == null) return .{ .mine = g };
             continue;
         }
         s.scan_mutex.lockUncancelable(io);
