@@ -35669,8 +35669,9 @@ fn instanceIdentity(
     bare_return_type: InternPool.Index,
     flags: struct { u32, bool, bool },
 ) Allocator.Error!u64 {
-    var h: std.hash.Wyhash = .init(0x66756e63); // "func"
-    try Zcu.Identity.hashInto(pt, &h, generic_owner);
+    var h = Zcu.Identity.hasher(pt.zcu, 0x66756e63); // "func"
+    // The pool ignores coercions of the generic owner, so the name has to as well.
+    try Zcu.Identity.hashInto(pt, &h, pt.zcu.intern_pool.unwrapCoercedFunc(generic_owner));
     try Zcu.Identity.hashInto(pt, &h, comptime_args);
     try Zcu.Identity.hashInto(pt, &h, runtime_param_tys);
     try Zcu.Identity.hashInto(pt, &h, bare_return_type);
@@ -35734,22 +35735,30 @@ pub fn setTypeName(
             if (zcu.sema.order_independent) {
                 // The counter below depends on analysis order. Name the type by its content
                 // identity instead (issue #8): same name on every run, any thread count.
-                const id = try Zcu.Identity.ofValue(pt, wip.index);
-                wip.setName(ip, try ip.getOrPutStringFmt(
+                const id = try Zcu.Identity.ofUnfinishedType(pt, wip.index);
+                var name = try ip.getOrPutStringFmt(
                     gpa,
                     io,
                     pt.tid,
                     "{f}__{s}_{x:0>16}",
                     .{ name_ctx.fmt(ip), anon_prefix, id },
                     .no_embedded_nulls,
-                ), try ip.getOrPutStringFmt(
+                );
+                var fqn = try ip.getOrPutStringFmt(
                     gpa,
                     io,
                     pt.tid,
                     "{f}__{s}_{x:0>16}",
                     .{ fqn_ctx.fmt(ip), anon_prefix, id },
                     .no_embedded_nulls,
-                ), .none);
+                );
+                if (try ip.claimMadeUpName(gpa, io, fqn, false, wip.index) == .rename) {
+                    const update = ip.name_clashes.update;
+                    name = try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}_g{d}", .{ name.fmt(ip), update }, .no_embedded_nulls);
+                    fqn = try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}_g{d}", .{ fqn.fmt(ip), update }, .no_embedded_nulls);
+                    assert(try ip.claimMadeUpName(gpa, io, fqn, true, wip.index) == .keep);
+                }
+                wip.setName(ip, name, fqn, .none);
                 break :strat;
             }
             // Atomic: analysis threads may name types at the same time (issue #7).

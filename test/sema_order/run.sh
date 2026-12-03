@@ -29,4 +29,25 @@ for f in "$dir"/*.zig; do
     n=$(echo "$results" | sort -u | wc -l)
     if [ "$n" -ne 1 ]; then echo "FAIL $name: $n different outputs"; fail=1; else echo "ok   $name"; fi
 done
+
+# Symbol names (issue #8), from the self-hosted ELF linker: same set for every order.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+symbols() {
+    "$zig" build-obj -target x86_64-linux -fno-llvm -fno-lld -fnew-linker --zig-lib-dir "$lib" \
+        -femit-bin="$tmp/symbols.o" "$@" "$dir/symbols.zig" || { echo "build failed: $*"; return; }
+    nm "$tmp/symbols.o" | sed -E 's/^[0-9a-f]* *//' | sort
+}
+symbols --debug-sema-order=shuffle:1 >"$tmp/want"
+for kind in __anon_ __lazy_; do
+    grep -Eq "${kind}([a-z_]+_)?[0-9a-f]{16}\$" "$tmp/want" || { echo "FAIL symbols: no hashed $kind name"; fail=1; }
+done
+symbols_ok=1
+check_symbols() {
+    symbols "$@" >"$tmp/got"
+    if ! diff "$tmp/want" "$tmp/got"; then echo "FAIL symbols: $* differs"; fail=1; symbols_ok=0; fi
+}
+for s in $(seq 2 16); do check_symbols --debug-sema-order=shuffle:$s; done
+for r in $(seq 1 6); do check_symbols -j4 --sema-threads=4; done
+if [ "$symbols_ok" -eq 1 ]; then echo "ok   symbol names"; fi
 exit $fail

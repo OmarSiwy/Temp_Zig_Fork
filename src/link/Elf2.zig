@@ -5785,9 +5785,8 @@ fn lazySymbolInner(elf: *Elf, lazy: link.File.LazySymbol) Error!link.File.Symbol
                 .const_data => .{ .lazy_const_data = @fromBackingInt(@intCast(gop.index)) },
             },
         );
-        var name_buf: [std.fmt.count("__lazy_const_data_{d}", .{std.math.maxInt(u32)})]u8 = undefined;
-        const name = std.mem.print(&name_buf, "__lazy_{t}_{d}", .{ lazy.kind, gop.index }) catch
-            unreachable;
+        var name_buf: link.MadeUpNameBuffer = undefined;
+        const name = try link.lazyName(comp.zcu.?, &name_buf, @intCast(gop.index), lazy);
         gop.value_ptr.* = .{
             .first_symbol = .null,
             .first_reloc = .none,
@@ -8653,8 +8652,8 @@ fn uavMapIndex(
             .moved = true, // see assert at end of `genUav`
             .alignment = resolved_align,
         }), .{ .uav = umi });
-        var name_buf: [std.fmt.count("__anon_{d}", .{std.math.maxInt(u32)})]u8 = undefined;
-        const name = std.mem.print(&name_buf, "__anon_{d}", .{umi}) catch unreachable;
+        var name_buf: link.MadeUpNameBuffer = undefined;
+        const name = try link.uavName(zcu, &name_buf, @backingInt(umi), uav_val);
         uav_gop.value_ptr.* = .{
             .first_symbol = .null,
             .first_reloc = .none,

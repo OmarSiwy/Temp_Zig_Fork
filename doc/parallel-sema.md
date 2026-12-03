@@ -28,7 +28,7 @@ a file can change it.
 | 2 | Which unit a dependency-loop error message starts from, compared with one thread. | Fixed across N > 1 runs: loops start at their first unit in source order. |
 | 3 | The "referenced by" notes that go through a shared comptime call. | Can differ. |
 | 4 | Branch quota of generic instances: a program that fails with "evaluation exceeded N backwards branches" on one thread because of declaration order compiles with N threads. | A quota failure in a generic instance is retried after all callers, with quotas raised along instance-to-instance calls (P4). |
-| 5 | Names of anonymous types and generic instances get a 16-digit content hash instead of a counter: `f__struct_2` becomes `f__struct_0274335d958f92ac`, `id__func_0` becomes `id__func_<hash>`. | Done (P7). Linker-made names (`__anon_N` in the new ELF linker) and LLVM duplicate numbering still use arrival order. |
+| 5 | Names of anonymous types and generic instances get a 16-digit content hash instead of a counter: `f__struct_2` becomes `f__struct_0274335d958f92ac`, `id__func_0` becomes `id__func_<hash>`. | Done (P7), also for the names the self-hosted linkers make up: `__anon_<hash>` and `__lazy_<kind>_<hash>`. LLVM duplicate numbering still uses arrival order. |
 | 6 | Order of tests, global assembly, exports, and codegen, type and export errors: sorted by source position when N > 1. | Done (P4). |
 
 The same rules apply to `--debug-sema-order=shuffle:SEED` with one thread, which is how they are
@@ -49,6 +49,7 @@ orders and 6 runs with 4 threads.
 | Flag | Effect |
 |---|---|
 | `-freproducible`, `-fno-reproducible` | Sort output at flush so every run writes the same bytes. Default: on with `--sema-threads` above 1, not incremental, and an output format that supports it (`-ofmt=c` so far). |
+| `--name-hash-seed=N` | Changes the hashes in made-up names (difference 5). Only needed if the compiler reports that two different things got the same name. In later incremental updates it appends `_g<update>` to the new name instead of reporting. |
 | `-fllvm-parts=N` | LLVM: optimize the whole module once, then generate machine code in N parts in parallel. Executables and dynamic libraries only; not with LTO, `-femit-asm`, ReleaseSmall or module-level assembly. Default 1. |
 | `-fllvm-split=codegen` | Where `-fllvm-parts` splits (the only mode implemented; `thin` is planned). |
 

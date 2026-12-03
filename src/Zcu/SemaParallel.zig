@@ -38,6 +38,9 @@ pub const Config = struct {
     /// `-freproducible` / `-fno-reproducible` (#12). `null` means: on when the output path
     /// supports it, analysis uses N > 1 threads, and the build is not incremental.
     reproducible: ?bool = null,
+    /// `--name-hash-seed` (#8): changes every content hash in a made-up name, to get out of a
+    /// hash collision that `Zcu.NameClashTable` reported.
+    name_hash_seed: u64 = 0,
 };
 
 /// Output paths that can put their output into a fixed order at flush (#12). The new ELF and
@@ -86,8 +89,9 @@ pub const Thread = struct {
     /// serial tail, stored branch quotas are raised along these edges to a fixpoint.
     quota_edges: std.ArrayList(QuotaEdge) = .empty,
     /// Content identities computed by this thread (#8). Keys are immutable, so entries never
-    /// go stale within an update.
-    identities: std.AutoHashMapUnmanaged(InternPool.Index, u64) = .empty,
+    /// go stale within an update; `beginUpdate` drops them, because a later update can move the
+    /// ZIR instructions they were computed from.
+    identities: Zcu.Identity.Cache = .empty,
     stats: SemaStats = .{},
 
     comptime {
@@ -192,6 +196,8 @@ pub const State = struct {
     scan_mutex: Io.Mutex = .init,
     scan_cond: Io.Condition = .init,
     reproducible_resolved: bool = false,
+    /// Like `Thread.identities`, for linker code (#8). See `Identity.ofValueInLinker`.
+    linker_identities: Zcu.Identity.Cache = .empty,
     /// Lock-free "finished" bits, valid while workers run (#11).
     done_bits: DoneBits = .{},
     rng: std.Random.DefaultPrng = .init(0),
@@ -243,6 +249,7 @@ pub const State = struct {
         for (s.threads) |*t| t.deinit(gpa);
         gpa.free(s.threads);
         s.threads = &.{};
+        s.linker_identities.deinit(gpa);
         s.claims.deinit(gpa);
         s.deferred.deinit(gpa);
         s.done_bits.deinit(gpa);
@@ -256,6 +263,13 @@ threadlocal var current_tid: Zcu.PerThread.Id = .main;
 fn nsSince(io: Io, start: Io.Timestamp) u64 {
     const ns = start.untilNow(io, .awake).nanoseconds;
     return if (ns < 0) 0 else @intCast(ns);
+}
+
+/// Called at the start of every update, before any other thread runs (#8).
+pub fn beginUpdate(zcu: *Zcu) void {
+    for (zcu.sema.threads) |*t| t.identities.clearRetainingCapacity();
+    zcu.sema.linker_identities.clearRetainingCapacity();
+    zcu.intern_pool.name_clashes.update = zcu.generation;
 }
 
 pub fn thread(zcu: *Zcu, tid: Zcu.PerThread.Id) *Thread {

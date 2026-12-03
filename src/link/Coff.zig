@@ -3195,8 +3195,9 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
                     };
                 },
                 .uav => |umi| {
-                    var name_buf: [std.fmt.count("__anon_{d}", .{std.math.maxInt(u32)})]u8 = undefined;
-                    const name = std.mem.print(&name_buf, "__anon_{d}", .{umi}) catch unreachable;
+                    const zcu = coff.base.comp.zcu.?;
+                    var name_buf: link.MadeUpNameBuffer = undefined;
+                    const name = try link.uavName(zcu, &name_buf, @backingInt(umi), umi.uavValue(coff));
                     break :blk .{
                         try coff.getOrPutSymbolName(.{ .slice = name }),
                         0,
@@ -3205,12 +3206,9 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
                 },
                 inline .lazy_code, .lazy_const_data => |mi, tag| {
                     const lazy_sym = mi.lazySymbol(coff);
-                    var name_buf: [
-                        std.fmt.count("__lazy_const_data_{d}", .{std.math.maxInt(u32)})
-                    ]u8 = undefined;
-                    const name = std.mem.print(&name_buf, "__lazy_{t}_{d}", .{
-                        lazy_sym.kind, mi,
-                    }) catch unreachable;
+                    const zcu = coff.base.comp.zcu.?;
+                    var name_buf: link.MadeUpNameBuffer = undefined;
+                    const name = try link.lazyName(zcu, &name_buf, @backingInt(mi), lazy_sym);
 
                     break :blk .{
                         try coff.getOrPutSymbolName(.{ .slice = name }),

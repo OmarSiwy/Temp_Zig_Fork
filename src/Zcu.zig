@@ -46,6 +46,7 @@ const dev = @import("dev.zig");
 const Zoir = std.zig.Zoir;
 pub const SemaParallel = @import("Zcu/SemaParallel.zig");
 pub const Identity = @import("Zcu/Identity.zig");
+pub const NameClashTable = @import("Zcu/NameClashTable.zig");
 const ZonGen = std.zig.ZonGen;
 
 comptime {

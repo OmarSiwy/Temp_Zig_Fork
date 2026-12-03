@@ -541,6 +541,8 @@ const compile_usage =
     \\  -j<N>                     Limit concurrent jobs (default is to use all CPU cores)
     \\  --sema-threads=<N>        Analyze on up to N threads (default 1). Results can differ
     \\                            from one thread only as listed in doc/parallel-sema.md
+    \\  --name-hash-seed=<N>      With --sema-threads above 1, change the hashes in names made up
+    \\                            by the compiler, to resolve a reported name clash
     \\  -fincremental             Enable incremental compilation
     \\  -fllvm-parts=<N>          With LLVM, optimize the whole module once, then generate
     \\                            machine code in N parts in parallel (exe and dynamic lib only)
@@ -1266,6 +1268,10 @@ fn buildOutputType(
                         };
                     } else if (mem.eql(u8, arg, "--debug-sema-stats")) {
                         sema_config.stats = true;
+                    } else if (mem.cutPrefix(u8, arg, "--name-hash-seed=")) |str| {
+                        sema_config.name_hash_seed = std.fmt.parseUnsigned(u64, str, 10) catch |err| {
+                            fatal("unable to parse --name-hash-seed {q}: {t}", .{ str, err });
+                        };
                     } else if (mem.cutPrefix(u8, arg, "--debug-parallel-update-min=")) |str| {
                         sema_config.parallel_update_min = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
                             fatal("unable to parse --debug-parallel-update-min {q}: {t}", .{ str, err });

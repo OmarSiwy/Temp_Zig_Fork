@@ -13,10 +13,16 @@
 //! - Reified type: ZIR instruction plus `type_hash`, which Sema computes from identities.
 //! - Declaration: identity of its namespace's owner type, then its name. Declarations without
 //!   analysis info (generic instance owners) use their fully qualified name, which P7 makes stable.
-//! - Function: its owner declaration; a generic instance uses its generic owner, its comptime
-//!   arguments and its function type.
+//!   An `@extern` has no declaration of its own and uses its options and ZIR instruction.
+//! - Function: its owner declaration and its type; a generic instance uses its generic owner, its
+//!   comptime arguments and its function type.
+//! - Inferred error set: its function, with the error set left out of the function's type.
 //! - Error set: its names, combined in an order-free way.
-//! - Everything else: a tag, then each field, recursively.
+//! - Everything else: a tag, then each field, recursively. Strings are hashed with their length,
+//!   so that the names `ab`, `c` and the names `a`, `bc` differ.
+//!
+//! `--name-hash-seed` changes every identity, to get out of a 64-bit collision that
+//! `NameClashTable` found.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -27,15 +33,19 @@ const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const SemaParallel = Zcu.SemaParallel;
 
-/// Deep enough for any real type; past it the remaining structure is summarized by a constant,
-/// which stays deterministic.
-const max_depth = 128;
+/// Deep enough for any real type; past it the remaining structure is summarized by a constant.
+/// ponytail: comptime pointer chains longer than this whose links hold equal content get equal
+/// identities, which `NameClashTable` then reports. Hash bottom-up if a real program needs it.
+const max_depth = 512;
+
+/// Identities computed so far, used by one thread at a time.
+pub const Cache = std.AutoHashMapUnmanaged(Index, u64);
 
 const Ctx = struct {
     zcu: *Zcu,
-    /// The thread whose cache is used, or `null` to compute without a cache (and without
-    /// allocating), for callers that only have a `*const Zcu`, such as type-name printers.
-    tid: ?Zcu.PerThread.Id,
+    /// `null` to compute without a cache (and without allocating), for callers that only have a
+    /// `*const Zcu`, such as type-name printers.
+    cache: ?*Cache,
     depth: u32,
 
     fn ip(c: Ctx) *InternPool {
@@ -43,45 +53,69 @@ const Ctx = struct {
     }
 
     fn deeper(c: Ctx) Ctx {
-        return .{ .zcu = c.zcu, .tid = c.tid, .depth = c.depth + 1 };
+        return .{ .zcu = c.zcu, .cache = c.cache, .depth = c.depth + 1 };
+    }
+
+    fn fromThread(pt: Zcu.PerThread) Ctx {
+        return .{ .zcu = pt.zcu, .cache = &SemaParallel.thread(pt.zcu, pt.tid).identities, .depth = 0 };
     }
 };
 
 /// Identity of any interned value or type.
 pub fn ofValue(pt: Zcu.PerThread, index: Index) Allocator.Error!u64 {
-    return valueIdentity(.{ .zcu = pt.zcu, .tid = pt.tid, .depth = 0 }, index);
+    return valueIdentity(.fromThread(pt), index);
+}
+
+/// Identity of a container type that is still being built. Leaves no cache entry for it: if the
+/// type is cancelled, the intern pool can give its index to something else.
+pub fn ofUnfinishedType(pt: Zcu.PerThread, index: Index) Allocator.Error!u64 {
+    const c: Ctx = .fromThread(pt);
+    const id = try valueIdentity(c, index);
+    _ = c.cache.?.remove(index);
+    return id;
+}
+
+/// Like `ofValue`, for linker code, most of which has no `PerThread`. Only one thread at a time
+/// runs linker code (the link task, then the main thread once that task has ended), so it has a
+/// cache of its own and never touches the cache of an analysis thread.
+pub fn ofValueInLinker(zcu: *Zcu, index: Index) Allocator.Error!u64 {
+    return valueIdentity(.{ .zcu = zcu, .cache = &zcu.sema.linker_identities, .depth = 0 }, index);
 }
 
 /// Like `ofValue`, without a cache. Never allocates. For printers that have no `PerThread`.
 pub fn ofValueUncached(zcu: *const Zcu, index: Index) u64 {
-    return valueIdentity(.{ .zcu = @constCast(zcu), .tid = null, .depth = 0 }, index) catch unreachable;
+    return valueIdentity(.{ .zcu = @constCast(zcu), .cache = null, .depth = 0 }, index) catch unreachable;
 }
 
 /// Like `ofNav`, without a cache. Never allocates.
 pub fn ofNavUncached(zcu: *const Zcu, nav: InternPool.Nav.Index) u64 {
-    return navIdentity(.{ .zcu = @constCast(zcu), .tid = null, .depth = 0 }, nav) catch unreachable;
+    return navIdentity(.{ .zcu = @constCast(zcu), .cache = null, .depth = 0 }, nav) catch unreachable;
 }
 
 /// Identity of a declaration.
 pub fn ofNav(pt: Zcu.PerThread, nav: InternPool.Nav.Index) Allocator.Error!u64 {
-    return navIdentity(.{ .zcu = pt.zcu, .tid = pt.tid, .depth = 0 }, nav);
+    return navIdentity(.fromThread(pt), nav);
 }
 
 /// Hashes `value` into `h` the way identities are built: indices become identities, strings
 /// become bytes. Sema uses it for `type_hash` of reified types.
 pub fn hashInto(pt: Zcu.PerThread, h: *Wyhash, value: anytype) Allocator.Error!void {
-    return hashAny(.{ .zcu = pt.zcu, .tid = pt.tid, .depth = 0 }, h, value);
+    return hashAny(.fromThread(pt), h, value);
+}
+
+/// A hasher for one kind of identity. `kind` keeps different kinds apart.
+pub fn hasher(zcu: *const Zcu, kind: u64) Wyhash {
+    return .init(kind ^ zcu.sema.config.name_hash_seed);
 }
 
 fn valueIdentity(c: Ctx, index: Index) Allocator.Error!u64 {
     if (index == .none) return 0x6e6f6e65; // "none"
     if (c.depth >= max_depth) return 0x64656570; // "deep"
-    const cache = if (c.tid) |tid| &SemaParallel.thread(c.zcu, tid).identities else null;
-    if (cache) |m| if (m.get(index)) |id| return id;
+    if (c.cache) |m| if (m.get(index)) |id| return id;
 
     const ip = c.ip();
     const inner = c.deeper();
-    var h: Wyhash = .init(0);
+    var h = hasher(c.zcu, 0);
     const key = ip.indexToKey(index);
     hashU64(&h, @backingInt(std.meta.activeTag(key)));
     switch (key) {
@@ -118,50 +152,71 @@ fn valueIdentity(c: Ctx, index: Index) Allocator.Error!u64 {
         inline else => |payload| try hashAny(inner, &h, payload),
     }
     const id = h.final();
-    if (cache) |m| try m.put(c.zcu.gpa, index, id);
+    if (c.cache) |m| try m.put(c.zcu.gpa, index, id);
     return id;
 }
 
 /// A function is named by where it is declared; a generic instance also by its arguments.
-/// `with_type` is false when hashing an inferred error set, to break the cycle through the type.
+/// `with_type` is false when hashing an inferred error set: the set is then left out of the
+/// function's type, as in the intern pool's own key, to break the cycle through the type.
 fn hashFunc(c: Ctx, h: *Wyhash, func: InternPool.Key.Func, index: Index, with_type: bool) Allocator.Error!void {
     const ip = c.ip();
-    if (func.generic_owner == .none or func.generic_owner == index) {
+    const is_instance = func.generic_owner != .none and func.generic_owner != index;
+    if (is_instance) {
+        hashU64(h, try valueIdentity(c, func.generic_owner));
+        for (func.comptime_args.get(ip)) |arg| hashU64(h, try valueIdentity(c, arg));
+    } else {
         hashU64(h, try navIdentity(c, func.owner_nav));
-        return;
     }
-    hashU64(h, try valueIdentity(c, func.generic_owner));
-    for (func.comptime_args.get(ip)) |arg| hashU64(h, try valueIdentity(c, arg));
-    if (with_type) hashU64(h, try valueIdentity(c, func.ty));
+    if (with_type) {
+        // Also for a plain function: one coerced to another type is a different value.
+        hashU64(h, try valueIdentity(c, func.ty));
+    } else if (is_instance) {
+        // Instances can differ in nothing but the types of their runtime parameters.
+        var ty = ip.indexToFuncType(func.ty).?;
+        ty.return_type = ip.errorUnionPayload(ty.return_type);
+        try hashAny(c, h, ty);
+    }
 }
 
 fn navIdentity(c: Ctx, nav_index: InternPool.Nav.Index) Allocator.Error!u64 {
     const ip = c.ip();
     const nav = ip.getNav(nav_index);
-    var h: Wyhash = .init(0x6e6176); // "nav"
+    var h = hasher(c.zcu, 0x6e6176); // "nav"
     if (nav.analysis) |a| {
         const owner_type = c.zcu.namespacePtr(a.namespace).owner_type;
         hashU64(&h, try valueIdentity(c.deeper(), owner_type));
-        h.update(nav.name.toSlice(ip));
+        hashBytes(&h, nav.name.toSlice(ip));
+    } else if (nav.getExtern(ip)) |@"extern"| {
+        // Two `@extern`s can have the same name. `owner_nav` is this declaration.
+        inline for (@typeInfo(InternPool.Key.Extern).@"struct".field_names) |field_name| {
+            if (comptime std.mem.eql(u8, field_name, "owner_nav")) continue;
+            try hashAny(c.deeper(), &h, @field(@"extern", field_name));
+        }
     } else {
-        h.update(nav.fqn.toSlice(ip));
+        hashBytes(&h, nav.fqn.toSlice(ip));
     }
     return h.final();
 }
 
 fn trackedInstIdentity(c: Ctx, tracked: InternPool.TrackedInst.Index) u64 {
     const zcu = c.zcu;
-    var h: Wyhash = .init(0x7a6972); // "zir"
+    var h = hasher(c.zcu, 0x7a6972); // "zir"
     const full = tracked.resolveFull(c.ip()) orelse return h.final();
     const path = zcu.fileByIndex(full.file).path;
     hashU64(&h, @backingInt(path.root));
-    h.update(path.sub_path);
+    hashBytes(&h, path.sub_path);
     hashU64(&h, @backingInt(full.inst));
     return h.final();
 }
 
 fn hashU64(h: *Wyhash, v: u64) void {
     h.update(std.mem.asBytes(&v));
+}
+
+fn hashBytes(h: *Wyhash, bytes: []const u8) void {
+    hashU64(h, bytes.len);
+    h.update(bytes);
 }
 
 /// Hashes any key payload. Index-like types are mapped to identities. Any other non-exhaustive
@@ -174,8 +229,8 @@ fn hashAny(c: Ctx, h: *Wyhash, value: anytype) Allocator.Error!void {
         InternPool.Nav.Index => return hashU64(h, try navIdentity(c, value)),
         InternPool.Nav.Index.Optional => return if (value.unwrap()) |n| hashU64(h, try navIdentity(c, n)) else hashU64(h, 0),
         InternPool.TrackedInst.Index => return hashU64(h, trackedInstIdentity(c, value)),
-        InternPool.NullTerminatedString => return h.update(value.toSlice(ip)),
-        InternPool.OptionalNullTerminatedString => return if (value.toSlice(ip)) |s| h.update(s) else hashU64(h, 0),
+        InternPool.NullTerminatedString => return hashBytes(h, value.toSlice(ip)),
+        InternPool.OptionalNullTerminatedString => return if (value.toSlice(ip)) |s| hashBytes(h, s) else hashU64(h, std.math.maxInt(u64)),
         InternPool.NamespaceIndex => return hashU64(h, try valueIdentity(c, c.zcu.namespacePtr(value).owner_type)),
         InternPool.CaptureValue => return switch (value.unwrap()) {
             .@"comptime" => |i| hashU64(h, try valueIdentity(c, i)),

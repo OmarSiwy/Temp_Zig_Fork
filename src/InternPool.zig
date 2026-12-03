@@ -39,6 +39,8 @@ wip_wait: struct {
     /// Set by `init`; `finish` and `cancel` have no `Io` parameter.
     io: ?Io = null,
 } = .{},
+/// Who holds each name made up from a content hash (issue #8).
+name_clashes: Zcu.NameClashTable = .{},
 /// Cached number of active bits in a `tid`.
 tid_width: if (single_threaded) u0 else std.math.Log2Int(u32),
 /// Cached shift amount to put a `tid` in the top bits of a 30-bit value.
@@ -6419,6 +6421,8 @@ pub fn deinit(ip: *InternPool, gpa: Allocator, io: Io) void {
     ip.dep_entries.deinit(gpa);
     ip.free_dep_entries.deinit(gpa);
 
+    ip.name_clashes.deinit(gpa);
+
     gpa.free(ip.shards);
     for (ip.locals) |*local| {
         const buckets_len = local.mutate.namespaces.buckets_list.len;
@@ -9181,6 +9185,12 @@ pub const WipContainerType = struct {
     }
 
     pub fn cancel(wip: WipContainerType, ip: *InternPool, tid: Zcu.PerThread.Id) void {
+        if (ip.wip_wait.io) |io| {
+            // If `setName` has not run, this is not the name of `wip.index`, and nothing happens.
+            const extra = ip.getLocalShared(wip.tid).extra.acquire();
+            const fqn: NullTerminatedString = @fromBackingInt(extra.view().items(.@"0")[wip.type_fqn_index]);
+            ip.name_clashes.release(io, fqn, wip.index);
+        }
         ip.remove(tid, wip.index);
         wip_depth -= 1;
         ip.wakeTypeWaiters();
@@ -10008,7 +10018,7 @@ fn finishFuncInstance(
     const fn_namespace = fn_owner_nav.analysis.?.namespace;
 
     // TODO: improve this name
-    const nav_name = switch (name_suffix) {
+    var nav_name = switch (name_suffix) {
         // Atomic: analysis threads may create instances at the same time.
         .counter => |counter| try ip.getOrPutStringFmt(gpa, io, tid, "{f}__func_{d}", .{
             fn_owner_nav.name.fmt(ip), @atomicRmw(u32, counter, .Add, 1, .monotonic),
@@ -10017,7 +10027,14 @@ fn finishFuncInstance(
             fn_owner_nav.name.fmt(ip), hash,
         }, .no_embedded_nulls),
     };
-    const nav_fqn = try ip.namespacePtr(fn_namespace).internFullyQualifiedName(ip, gpa, io, tid, nav_name);
+    var nav_fqn = try ip.namespacePtr(fn_namespace).internFullyQualifiedName(ip, gpa, io, tid, nav_name);
+    if (name_suffix == .hash and try ip.claimMadeUpName(gpa, io, nav_fqn, false, func_index) == .rename) {
+        nav_name = try ip.getOrPutStringFmt(gpa, io, tid, "{f}_g{d}", .{
+            nav_name.fmt(ip), ip.name_clashes.update,
+        }, .no_embedded_nulls);
+        nav_fqn = try ip.namespacePtr(fn_namespace).internFullyQualifiedName(ip, gpa, io, tid, nav_name);
+        assert(try ip.claimMadeUpName(gpa, io, nav_fqn, true, func_index) == .keep);
+    }
     const nav_index = try ip.createNav(gpa, io, tid, nav_name, nav_fqn, .{
         .type = ip.typeOf(func_index),
         .@"align" = fn_owner_nav.resolved.?.@"align",
@@ -10033,6 +10050,22 @@ fn finishFuncInstance(
     extra.view().items(.@"0")[
         func_extra_index + std.meta.fieldIndex(Tag.FuncInstance, "owner_nav").?
     ] = @backingInt(nav_index);
+}
+
+/// Claims the name of a type or a generic function instance. See `Zcu.NameClashTable`.
+pub fn claimMadeUpName(
+    ip: *InternPool,
+    gpa: Allocator,
+    io: Io,
+    fqn: NullTerminatedString,
+    renamed: bool,
+    owner: Index,
+) Allocator.Error!Zcu.NameClashTable.Result {
+    return ip.name_clashes.claim(gpa, io, .{
+        .kind = .frontend,
+        .renamed = renamed,
+        .id = @backingInt(fqn),
+    }, owner);
 }
 
 pub fn getIfExists(ip: *const InternPool, key: Key) ?Index {

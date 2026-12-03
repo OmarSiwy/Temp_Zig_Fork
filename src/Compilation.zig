@@ -4168,6 +4168,7 @@ pub fn getAllErrorsAlloc(comp: *Compilation) Allocator.Error!ErrorBundle {
             }.lessThan);
             for (sorted) |error_msg| try addModuleErrorMsg(zcu, &bundle, error_msg.*, false);
         }
+        for (zcu.intern_pool.name_clashes.clashes.items) |clash| try addNameClashError(zcu, &bundle, clash);
 
         const actual_error_count = zcu.intern_pool.global_error_set.getNamesFromMainThread().len;
         if (actual_error_count > zcu.error_limit) {
@@ -4478,6 +4479,70 @@ pub fn addModuleErrorMsg(
     }
 }
 
+/// Two different things were given the same made-up name (issue #8): their content hashes collide.
+fn addNameClashError(zcu: *Zcu, eb: *ErrorBundle.Wip, clash: Zcu.NameClashTable.Clash) Allocator.Error!void {
+    const gpa = eb.gpa;
+    const ip = &zcu.intern_pool;
+    const a, const b = clash.owners;
+    assert(a != b);
+
+    if (clash.key.kind != .frontend) {
+        try eb.addRootErrorMessage(.{
+            .msg = try eb.printString(
+                "two different things got the symbol name '{s}{x:0>16}'; try another '--name-hash-seed=N'",
+                .{ clash.key.kind.prefix(), clash.key.id },
+            ),
+            .notes_len = 2,
+        });
+        const notes_start = try eb.reserveNotes(2);
+        for (notes_start.., clash.owners) |note, owner| {
+            const msg = switch (clash.key.kind) {
+                .frontend => unreachable,
+                .uav => try eb.printString("constant of type '{f}': {f}", .{
+                    Type.fromInterned(ip.typeOf(owner)).fmt(zcu), Value.fromInterned(owner).fmtValue(zcu),
+                }),
+                .lazy_code, .lazy_const_data => try eb.printString("for type '{f}'", .{
+                    Type.fromInterned(owner).fmt(zcu),
+                }),
+            };
+            eb.extra.items[note] = @backingInt(eb.addErrorMessageAssumeCapacity(.{ .msg = msg }));
+        }
+        return;
+    }
+
+    const a_src, const a_name = madeUpNameOwner(zcu, a);
+    const b_src, const b_name = madeUpNameOwner(zcu, b);
+    assert(a_name == b_name);
+    // An incremental update deleted one of them, so there is no clash any more.
+    if (a_src.upgradeOrLost(zcu) == null or b_src.upgradeOrLost(zcu) == null) return;
+
+    // Which one came first depends on thread timing.
+    const swap = a_src.order(b_src, zcu) == .gt;
+    const msg = try gpa.print(
+        "two different things got the name '{f}'; try another '--name-hash-seed=N'",
+        .{a_name.fmt(ip)},
+    );
+    defer gpa.free(msg);
+    var notes: [1]Zcu.ErrorMsg = .{.{ .src_loc = if (swap) a_src else b_src, .msg = "other one here" }};
+    try addModuleErrorMsg(zcu, eb, .{
+        .src_loc = if (swap) b_src else a_src,
+        .msg = msg,
+        .notes = &notes,
+    }, false);
+}
+
+/// Where a type or generic function instance was declared, and its fully qualified name.
+fn madeUpNameOwner(zcu: *Zcu, owner: InternPool.Index) struct { Zcu.LazySrcLoc, InternPool.NullTerminatedString } {
+    const ip = &zcu.intern_pool;
+    switch (ip.indexToKey(owner)) {
+        .func => |func| return .{ zcu.navSrcLoc(func.owner_nav), ip.getNav(func.owner_nav).fqn },
+        else => {
+            const ty: Type = .fromInterned(owner);
+            return .{ ty.srcLoc(zcu), ty.containerTypeName(ip).fqn };
+        },
+    }
+}
+
 fn addWholeFileError(
     zcu: *Zcu,
     eb: *ErrorBundle.Wip,
@@ -4550,6 +4615,8 @@ fn performAllTheWork(
 
     var misc_group: Io.Group = .init;
     defer misc_group.cancel(io);
+
+    if (comp.zcu) |zcu| Zcu.SemaParallel.beginUpdate(zcu);
 
     try comp.link_queue.start(comp, update_arena);
     defer comp.link_queue.cancel(io);
