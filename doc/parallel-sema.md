@@ -10,8 +10,8 @@ N threads are used only when all of these hold. Otherwise the compiler prints
 nothing and analyzes on one thread:
 
 - `-j` gives at least 3 threads (one stays with the linker).
-- The build is not incremental (`-fincremental` arrives with P9).
-- The backend is not LLVM (parallel LLVM arrives with P8).
+- On a later incremental update, at least `--debug-parallel-update-min` units are outdated.
+- The backend is not LLVM. Analysis threads with LLVM need one IR builder per part (P8 step 1, not done yet); `-fllvm-parts` already parallelizes LLVM code generation.
 - The backend generates code on its own thread, or there is no output file
   (`-fno-emit-bin`).
 
@@ -41,7 +41,20 @@ orders and 6 runs with 4 threads.
 |---|---|
 | `--debug-sema-order=default\|reverse\|shuffle:SEED` | Picks ready units in a different order. With one thread this is the P2 order-dependence test. |
 | `--debug-defer-every=K` | Defers every K-th unit to the serial tail, to exercise the retry path. |
-| `--debug-sema-stats` | Prints per-thread counts: units per kind, claims, waits, deferrals and idle time. |
+| `--debug-sema-stats` | Prints per-thread counts: units per kind, claims, waits, deferrals, idle time, done-bit hits and lock wait times. |
+| `--debug-parallel-update-min=N` | Later incremental updates use threads only if at least N units are outdated (default 256). |
+
+## Other flags
+
+| Flag | Effect |
+|---|---|
+| `-freproducible`, `-fno-reproducible` | Sort output at flush so every run writes the same bytes. Default: on with `--sema-threads` above 1, not incremental, and an output format that supports it (`-ofmt=c` so far). |
+| `-fllvm-parts=N` | LLVM: optimize the whole module once, then generate machine code in N parts in parallel. Executables and dynamic libraries only; not with LTO, `-femit-asm`, ReleaseSmall or module-level assembly. Default 1. |
+| `-fllvm-split=codegen` | Where `-fllvm-parts` splits (the only mode implemented; `thin` is planned). |
+
+Environment variables for test harnesses: `ZIG_SEMA_THREADS=N` sets the default of `--sema-threads`,
+and raises the default `-j` to at least N + 1. `ZIG_SEMA_PARALLEL_UPDATE_MIN=N` sets the default of
+`--debug-parallel-update-min`.
 
 ## How it works, in short
 

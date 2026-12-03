@@ -109,6 +109,11 @@ enum ZigLLVMFloatABI {
 ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
     char **error_message, const ZigLLVMEmitOptions *options);
 
+// Optimizes `module_ref` whole, like `ZigLLVMTargetMachineEmitToFile`, then splits it `n` ways and
+// writes `n` object files in parallel (issue #9). `options->bin_filename` is ignored.
+ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitSplit(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
+    char **error_message, const ZigLLVMEmitOptions *options, const char *const *bin_filenames, size_t n);
+
 ZIG_EXTERN_C LLVMTargetMachineRef ZigLLVMCreateTargetMachine(LLVMTargetRef T, const char *Triple,
     const char *CPU, const char *Features, LLVMCodeGenOptLevel Level, LLVMRelocMode Reloc,
     LLVMCodeModel CodeModel, bool function_sections, bool data_sections, ZigLLVMFloatABI float_abi,

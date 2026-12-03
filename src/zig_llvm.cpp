@@ -34,6 +34,8 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/InitializePasses.h>
 #include <llvm/MC/TargetRegistry.h>
+#include <llvm/CodeGen/ParallelCG.h>
+#include <llvm/Config/llvm-config.h>
 #include <llvm/Passes/OptimizationLevel.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Passes/StandardInstrumentations.h>
@@ -435,6 +437,71 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
         TimerGroup::printAll(os);
         TimerGroup::clearAll();
         *options->time_report_out = LLVMCreateMessage(out_str.c_str());
+    }
+    return false;
+}
+
+// Parallel LLVM code generation (issue #9, P8, release default). The module is optimized once,
+// whole, exactly as `ZigLLVMTargetMachineEmitToFile` does, so every cross-function optimization
+// stays available. Only then is it split, and the parts are compiled to machine code on parallel
+// threads, each with its own context and target machine (`llvm::splitCodeGen`). Internal symbols
+// referenced across parts are made external with hidden visibility, which is safe because the
+// caller only uses this for executables and shared libraries that Zig links itself.
+ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitSplit(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
+    char **error_message, const ZigLLVMEmitOptions *options, const char *const *bin_filenames, size_t n)
+{
+    if (n == 0 || options->asm_filename != nullptr || options->lto) {
+        *error_message = strdup("ZigLLVMTargetMachineEmitSplit: needs at least one object, no asm, no LTO");
+        return true;
+    }
+
+    // 1. Optimize the whole module, and write any requested IR or bitcode, with no object output.
+    ZigLLVMEmitOptions optimize_only = *options;
+    optimize_only.bin_filename = nullptr;
+    if (ZigLLVMTargetMachineEmitToFile(targ_machine_ref, module_ref, error_message, &optimize_only)) {
+        return true;
+    }
+
+    // 2. One output stream per part.
+    std::vector<std::unique_ptr<raw_fd_ostream>> streams;
+    std::vector<raw_pwrite_stream *> stream_ptrs;
+    streams.reserve(n);
+    stream_ptrs.reserve(n);
+    for (size_t i = 0; i < n; i += 1) {
+        std::error_code EC;
+        auto os = std::make_unique<raw_fd_ostream>(bin_filenames[i], EC, sys::fs::OF_None);
+        if (EC) {
+            *error_message = strdup((const char *)StringRef(EC.message()).bytes_begin());
+            return true;
+        }
+        stream_ptrs.push_back(os.get());
+        streams.push_back(std::move(os));
+    }
+
+    // 3. Split and generate code in parallel. Each part gets a fresh target machine configured
+    // like the caller's.
+    TargetMachine &tm = *reinterpret_cast<TargetMachine*>(targ_machine_ref);
+    const Target &target = tm.getTarget();
+    auto factory = [&]() -> std::unique_ptr<TargetMachine> {
+        return std::unique_ptr<TargetMachine>(target.createTargetMachine(
+#if LLVM_VERSION_MAJOR >= 21
+            tm.getTargetTriple(),
+#else
+            tm.getTargetTriple().str(),
+#endif
+            tm.getTargetCPU(), tm.getTargetFeatureString(), tm.Options,
+            tm.getRelocationModel(), tm.getCodeModel(), tm.getOptLevel()));
+    };
+    splitCodeGen(*unwrap(module_ref), stream_ptrs, {}, factory, CodeGenFileType::ObjectFile,
+        /*PreserveLocals=*/false);
+
+    for (auto &os : streams) {
+        os->close();
+        if (os->has_error()) {
+            *error_message = strdup((const char *)StringRef(os->error().message()).bytes_begin());
+            os->clear_error();
+            return true;
+        }
     }
     return false;
 }

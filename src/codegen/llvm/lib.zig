@@ -265,6 +265,9 @@ pub const EmitOptions = struct {
     asm_path: ?[:0]const u8,
     opt_ir_path: ?[:0]const u8,
     opt_bc_path: ?[:0]const u8,
+    /// More than one path: after whole-module optimization, split the module this many ways and
+    /// generate the objects in parallel (issue #9). `bin_path` and `asm_path` must be null.
+    bin_parts: []const [:0]const u8 = &.{},
 };
 pub fn emit(
     comp: *Compilation,
@@ -404,7 +407,18 @@ pub fn emit(
     }
     if (comp.time_report) |_| lowered_options.time_report_out = &time_report_c_str;
     lowered_options.asm_filename = if (options.asm_path) |x| x.ptr else null;
-    if (target_machine.emitToFile(module, &error_message, &lowered_options)) {
+    if (options.bin_parts.len > 1) {
+        assert(options.bin_path == null and options.asm_path == null);
+        const paths = try comp.gpa.alloc([*:0]const u8, options.bin_parts.len);
+        defer comp.gpa.free(paths);
+        for (paths, options.bin_parts) |*dst, src| dst.* = src.ptr;
+        if (target_machine.emitSplit(module, &error_message, &lowered_options, paths.ptr, paths.len)) {
+            defer bindings.disposeMessage(error_message);
+            return diags.fail("LLVM failed to emit {d} parts ir={s} bc={s}: {s}", .{
+                paths.len, opt_llvm_ir_msg, opt_llvm_bc_msg, error_message,
+            });
+        }
+    } else if (target_machine.emitToFile(module, &error_message, &lowered_options)) {
         defer bindings.disposeMessage(error_message);
         return diags.fail("LLVM failed to emit asm={s} bin={s} ir={s} bc={s}: {s}", .{
             emit_asm_msg, emit_bin_msg, opt_llvm_ir_msg, opt_llvm_bc_msg, error_message,

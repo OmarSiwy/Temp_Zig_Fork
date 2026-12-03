@@ -259,6 +259,8 @@ emit_bin: ?[]const u8,
 /// Does not change for the lifetime of this `Compilation`.
 /// Cwd-relative if `cache_use == .none`. Otherwise, relative to our subdirectory in the cache.
 emit_asm: ?[]const u8,
+/// Requested number of LLVM code generation parts (`-fllvm-parts`, issue #9). See `llvmPartCount`.
+llvm_parts: u32,
 /// Non-`null` iff we are emitting an implib.
 /// Does not change for the lifetime of this `Compilation`.
 /// Cwd-relative if `cache_use == .none`. Otherwise, relative to our subdirectory in the cache.
@@ -1550,6 +1552,8 @@ pub const CreateOptions = struct {
     debug_incremental: bool = false,
     /// Threads and ordering for semantic analysis (`--sema-threads`, `--debug-sema-order`).
     sema_config: Zcu.SemaParallel.Config = .{},
+    /// `-fllvm-parts=N` (issue #9). 1 keeps one LLVM object.
+    llvm_parts: u32 = 1,
     /// Normally when you create a `Compilation`, Zig will automatically build
     /// and link in required dependencies, such as compiler-rt and libc. When
     /// building such dependencies themselves, this flag must be set to avoid
@@ -2171,6 +2175,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .oneshot_prelink_tasks = .empty,
             .emit_bin = try options.emit_bin.resolve(arena, &options, .bin),
             .emit_asm = try options.emit_asm.resolve(arena, &options, .@"asm"),
+            .llvm_parts = options.llvm_parts,
             .emit_implib = try options.emit_implib.resolve(arena, &options, .implib),
             .emit_llvm_ir = try options.emit_llvm_ir.resolve(arena, &options, .llvm_ir),
             .emit_llvm_bc = try options.emit_llvm_bc.resolve(arena, &options, .llvm_bc),
@@ -2637,6 +2642,31 @@ pub fn clearMiscFailures(comp: *Compilation) void {
     comp.misc_failures.deinit(comp.gpa);
     comp.misc_failures = .{};
 }
+
+/// How many LLVM code generation parts this build uses (issue #9). Splitting happens after
+/// whole-module optimization, so no optimization is lost; it is still limited to the cases
+/// where it is always safe:
+/// - executables and shared libraries, which Zig links itself, so the symbols that cross parts
+///   (made external and hidden by the split) never leave the output;
+/// - no LTO (the output is bitcode), no `-femit-asm` (one assembly file);
+/// - not ReleaseSmall, whose size passes work best on one module;
+/// - no module-level assembly, which can define state later blocks depend on.
+pub fn llvmPartCount(comp: *const Compilation, zcu: *const Zcu) u32 {
+    if (comp.llvm_parts <= 1) return 1;
+    if (comp.config.lto != .none) return 1;
+    if (comp.root_mod.optimize_mode == .small) return 1;
+    switch (comp.config.output_mode) {
+        .Exe => {},
+        .Lib => if (comp.config.link_mode != .dynamic) return 1,
+        .Obj => return 1,
+    }
+    if (comp.emit_asm != null) return 1;
+    if (zcu.global_assembly.count() != 0) return 1;
+    return @min(comp.llvm_parts, max_llvm_parts);
+}
+
+/// Cap on LLVM parts: each holds its own LLVM context and target machine while it runs.
+pub const max_llvm_parts = 16;
 
 pub fn getTarget(comp: *const Compilation) *const Target {
     return &comp.root_mod.resolved_target.result;
@@ -3306,9 +3336,26 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 break :path try comp.resolveEmitPathFlush(arena, .temp, basename);
             } else null;
 
+            // With `-fllvm-parts` (issue #9): one object per part, generated in parallel after
+            // whole-module optimization. Part paths are the object path plus ".partK.o".
+            const part_count = comp.llvmPartCount(zcu);
+            const part_paths: []Cache.Path = if (part_count > 1 and zcu_obj_path != null) paths: {
+                const base = zcu_obj_path.?;
+                const paths = try arena.alloc(Cache.Path, part_count);
+                for (paths, 0..) |*p, k| p.* = .{
+                    .root_dir = base.root_dir,
+                    .sub_path = try std.fmt.allocPrint(arena, "{s}.part{d}.o", .{ base.sub_path, k }),
+                };
+                break :paths paths;
+            } else &.{};
+            const part_path_strs = try arena.alloc([:0]const u8, part_paths.len);
+            for (part_path_strs, part_paths) |*dst, p| dst.* = try p.toStringZ(arena);
+
             libllvm.emit(comp, llvm_context, llvm_module, .{
                 .llvm_triple = llvm_triple,
+                .bin_parts = part_path_strs,
                 .bin_path = p: {
+                    if (part_paths.len > 1) break :p null;
                     const p = zcu_obj_path orelse break :p null;
                     break :p try p.toStringZ(arena);
                 },
@@ -3333,8 +3380,10 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             };
 
             if (zcu_obj_path) |path| {
-                // Tell the linker backend about the ZCU object emitted by LLVM.
-                link.doPrelinkTask(comp, .{ .load_object = path });
+                // Tell the linker backend about the ZCU object(s) emitted by LLVM.
+                if (part_paths.len > 1) {
+                    for (part_paths) |part| link.doPrelinkTask(comp, .{ .load_object = part });
+                } else link.doPrelinkTask(comp, .{ .load_object = path });
                 // `link.Queue` has not called `prelink` because it knew we would want to send that
                 // final link input. It is *our* responsibility to call `prelink` now we're done.
                 comp.bin_file.?.prelink() catch |err| switch (err) {

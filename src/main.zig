@@ -542,6 +542,9 @@ const compile_usage =
     \\  --sema-threads=<N>        Analyze on up to N threads (default 1). Results can differ
     \\                            from one thread only as listed in doc/parallel-sema.md
     \\  -fincremental             Enable incremental compilation
+    \\  -fllvm-parts=<N>          With LLVM, optimize the whole module once, then generate
+    \\                            machine code in N parts in parallel (exe and dynamic lib only)
+    \\  -fllvm-split=codegen      Where -fllvm-parts splits: after optimization (default)
     \\  -freproducible            With --sema-threads above 1, sort output so that every run
     \\                            writes the same bytes (default where supported)
     \\  -fno-reproducible         Keep output in arrival order
@@ -937,6 +940,7 @@ fn buildOutputType(
     var debug_compile_errors = false;
     var debug_incremental = false;
     var sema_config: Zcu.SemaParallel.Config = .{};
+    var llvm_parts: u32 = 1;
     // Lets test harnesses run every compilation with threads without changing their command
     // lines. The flags below override it.
     if (environ_map.get("ZIG_SEMA_THREADS")) |str| {
@@ -1510,6 +1514,17 @@ fn buildOutputType(
                             debug_incremental = true;
                         } else {
                             warn("Zig was compiled without debug extensions. --debug-incremental has no effect.", .{});
+                        }
+                    } else if (mem.cutPrefix(u8, arg, "-fllvm-parts=")) |str| {
+                        llvm_parts = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
+                            fatal("unable to parse -fllvm-parts {q}: {t}", .{ str, err });
+                        };
+                        if (llvm_parts < 1) fatal("-fllvm-parts must be at least 1", .{});
+                    } else if (mem.cutPrefix(u8, arg, "-fllvm-split=")) |str| {
+                        if (mem.eql(u8, str, "thin")) {
+                            fatal("-fllvm-split=thin is not implemented yet (issue #9, see HANDOFF.md)", .{});
+                        } else if (!mem.eql(u8, str, "codegen")) {
+                            fatal("expected codegen or thin after -fllvm-split=, found {q}", .{str});
                         }
                     } else if (mem.eql(u8, arg, "-freproducible")) {
                         sema_config.reproducible = true;
@@ -3803,6 +3818,7 @@ fn buildOutputType(
         .debug_compile_errors = debug_compile_errors,
         .debug_incremental = debug_incremental,
         .sema_config = sema_config,
+        .llvm_parts = llvm_parts,
         .enable_link_snapshots = enable_link_snapshots,
         .install_name = install_name,
         .entitlements = if (entitlements) |p| .initCwd(p) else null,

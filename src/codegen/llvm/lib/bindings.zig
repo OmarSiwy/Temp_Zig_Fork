@@ -142,6 +142,17 @@ pub const TargetMachine = opaque {
         options: *const EmitOptions,
     ) bool;
 
+    /// Optimizes the whole module, then generates `n` object files in parallel (issue #9).
+    pub const emitSplit = ZigLLVMTargetMachineEmitSplit;
+    extern fn ZigLLVMTargetMachineEmitSplit(
+        T: *TargetMachine,
+        M: *Module,
+        ErrorMessage: *[*:0]const u8,
+        options: *const EmitOptions,
+        bin_filenames: [*]const [*:0]const u8,
+        n: usize,
+    ) bool;
+
     pub const createTargetDataLayout = LLVMCreateTargetDataLayout;
     extern fn LLVMCreateTargetDataLayout(*TargetMachine) *TargetData;
 };
