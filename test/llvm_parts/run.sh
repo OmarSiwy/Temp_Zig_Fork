@@ -5,6 +5,8 @@
 #    Debug, ReleaseSafe and ReleaseFast, with and without debug info.
 # 2. In ReleaseFast, every function in the optimized IR is the same on every run with threads.
 # 3. Gate 4: a call across parts is still inlined in ReleaseFast.
+# 4. In Debug, where each part becomes its own object file, the executable has the same bytes on every
+#    run (issue #12), with one analysis thread and with eight.
 #
 # Usage: test/llvm_parts/run.sh <zig>
 set -eu
@@ -49,6 +51,25 @@ if [ "$hashes" -eq 1 ]; then echo "ok   optimized IR is the same on every run"; 
     echo "FAIL optimized IR: $hashes different outputs in 6 runs"
     fail=1
 fi
+
+# With several parts functions reach each part in the order the threads finish them, also with one
+# analysis thread. Each part is sorted before it is compiled, so that order must not show.
+# $1: label. The rest are options.
+same_bytes() {
+    label=$1
+    shift
+    count=$(for i in 1 2 3 4 5 6 7 8 9 10; do
+        build "$@" "$dir/main.zig" && sha256sum <"$tmp/exe"
+    done | sort -u | wc -l)
+    if [ "$count" -eq 1 ]; then echo "ok   $label"; else
+        echo "FAIL $label: $count different executables in 10 runs"
+        fail=1
+    fi
+}
+for threads in 1 8; do
+    same_bytes "Debug, stripped, 8 parts, threads=$threads: same bytes on every run" \
+        -ODebug -fstrip -fllvm-parts=8 --sema-threads=$threads
+done
 
 build -OReleaseFast -fstrip -fllvm-parts=8 -femit-llvm-ir="$tmp/inline.ll" "$dir/inline_main.zig"
 # The function keeps its own name, or takes that of its alias.

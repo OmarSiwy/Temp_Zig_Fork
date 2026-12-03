@@ -3438,7 +3438,7 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 const llvm_context, const llvm_module = (if (llvm_bitcodes.len == 1)
                     libllvm.loadGeneratedBitcode(comp, llvm_bitcodes[0])
                 else
-                    libllvm.loadGeneratedParts(comp, llvm_bitcodes)) catch |err| switch (err) {
+                    libllvm.loadGeneratedParts(comp, llvm_bitcodes, .whole)) catch |err| switch (err) {
                     error.AlreadyReported => return,
                     else => |e| return e,
                 };
@@ -3602,7 +3602,10 @@ fn flushLlvmPart(
     const path = obj_path orelse return bitcode;
     defer gpa.free(bitcode);
 
-    const llvm_context, const llvm_module = try libllvm.loadGeneratedBitcode(comp, bitcode);
+    // The threads filled this part in the order in which they got to it. Sorting it makes its object
+    // file the same on every run (issue #12), for the price of writing and reading the module once
+    // more, on this part's own task.
+    const llvm_context, const llvm_module = try libllvm.loadGeneratedParts(comp, &.{bitcode}, .one_part);
     defer llvm_context.dispose();
     gpa.free(bitcode);
     bitcode = &.{};

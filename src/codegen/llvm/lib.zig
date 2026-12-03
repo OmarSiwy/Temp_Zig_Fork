@@ -264,12 +264,25 @@ pub fn loadGeneratedBitcode(
     return .{ context, module };
 }
 
+/// What the modules given to `loadGeneratedParts` are.
+pub const PartsScope = enum {
+    /// All parts of the ZCU. The symbols they shared become internal to the joined module.
+    whole,
+    /// One part of several. Other parts refer to its symbols, which stay as they are.
+    one_part,
+};
+
 /// Like `loadGeneratedBitcode`, for the modules of a build with several LLVM parts. The result is one
 /// module whose order of functions and globals does not depend on thread timing.
 pub fn loadGeneratedParts(
     comp: *Compilation,
     bitcodes: []const []const u32,
+    scope: PartsScope,
 ) link.Error!struct { *bindings.Context, *bindings.Module } {
+    switch (scope) {
+        .whole => {},
+        .one_part => assert(bitcodes.len == 1),
+    }
     initializeLLVMTarget(comp.io, comp.getTarget().cpu.arch);
 
     const gpa = comp.gpa;
@@ -288,7 +301,7 @@ pub fn loadGeneratedParts(
 
     var module: *bindings.Module = undefined;
     var error_message: [*:0]const u8 = undefined;
-    if (context.linkParts(ptrs.ptr, lens.ptr, bitcodes.len, &module, &error_message)) {
+    if (context.linkParts(ptrs.ptr, lens.ptr, bitcodes.len, scope == .whole, &module, &error_message)) {
         defer bindings.disposeMessage(error_message);
         return comp.link_diags.fail("failed to join {d} LLVM parts: {s}", .{ bitcodes.len, error_message });
     }

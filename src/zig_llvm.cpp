@@ -655,6 +655,7 @@ static void sortModule(Module &m) {
     for (size_t i = 0; i < named_len; i += 1) {
         if (order[i]->hasInitializer()) visit(order[i]->getInitializer());
     }
+    for (const GlobalAlias *alias : aliases) visit(alias->getAliasee());
     for (const Function &f : m) {
         for (const Instruction &inst : instructions(f)) {
             for (const Use &use : inst.operands()) {
@@ -663,7 +664,26 @@ static void sortModule(Module &m) {
         }
     }
 
-    // Unnamed constants that nothing mentions stay in front. The optimizer deletes them first.
+    // Unnamed constants that nothing above mentions would stay in front, in the order in which the
+    // threads added them. The optimizer deletes them first, but at O0 nothing does, so delete the
+    // dead ones here. One that only metadata mentions is left where it is.
+    SmallVector<GlobalVariable *, 16> unvisited;
+    for (GlobalVariable &gv : m.globals()) {
+        if (!gv.hasName() && gv.hasLocalLinkage() && !seen.count(&gv)) unvisited.push_back(&gv);
+    }
+    bool erased = true;
+    while (erased) { // ends: every round but the last erases a variable, and there are finitely many
+        erased = false;
+        for (GlobalVariable *&gv : unvisited) {
+            if (gv == nullptr || gv->isUsedByMetadata()) continue;
+            gv->removeDeadConstantUsers();
+            if (!gv->use_empty()) continue;
+            gv->eraseFromParent();
+            gv = nullptr;
+            erased = true;
+        }
+    }
+
     for (GlobalVariable *gv : order) {
         m.removeGlobalVariable(gv);
         m.insertGlobalVariable(gv);
@@ -673,8 +693,11 @@ static void sortModule(Module &m) {
 // Joins the modules of `-fllvm-parts` into one (issue #9), which is then what a single module would
 // have been, except for the order of its contents: that is by name, whatever the threads did. The
 // result is created in `context_ref`.
+//
+// With `n == 1` and `internalize == false` nothing is joined: one part is put into that order, and
+// keeps the symbols that the other parts refer to.
 ZIG_EXTERN_C bool ZigLLVMLinkParts(LLVMContextRef context_ref, const char *const *bitcode, const size_t *bitcode_len,
-    size_t n, LLVMModuleRef *module_out, char **error_message)
+    size_t n, bool internalize, LLVMModuleRef *module_out, char **error_message)
 {
     // Linking happens in a context of its own, and its result moves to the caller's as bitcode. Reading
     // it back gives every use list the order of the sorted module, and leaves garbage behind.
@@ -712,9 +735,11 @@ ZIG_EXTERN_C bool ZigLLVMLinkParts(LLVMContextRef context_ref, const char *const
 
         // Functions and variables got external linkage only so that the parts could refer to each other
         // (`Object.setUnexportedLinkage`). Zig's exports are always aliases, and stay as they are.
-        for (GlobalObject &go : dest->global_objects()) {
-            if (!go.isDeclaration() && go.hasExternalLinkage() && go.hasHiddenVisibility()) {
-                go.setLinkage(GlobalValue::InternalLinkage);
+        if (internalize) {
+            for (GlobalObject &go : dest->global_objects()) {
+                if (!go.isDeclaration() && go.hasExternalLinkage() && go.hasHiddenVisibility()) {
+                    go.setLinkage(GlobalValue::InternalLinkage);
+                }
             }
         }
         sortModule(*dest);

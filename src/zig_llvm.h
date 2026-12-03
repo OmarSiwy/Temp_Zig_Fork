@@ -117,10 +117,11 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
 ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitSplit(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
     char **error_message, const ZigLLVMEmitOptions *options, const char *const *bin_filenames, size_t n);
 
-// Joins the `n` modules of `-fllvm-parts` into one, makes the symbols they shared internal again, and
-// sorts its functions and globals (issue #9). The result belongs to `context_ref`.
+// Joins the `n` modules of `-fllvm-parts` into one and sorts its functions and globals (issue #9).
+// `internalize` makes the symbols that the parts shared internal again; it must be false if the
+// modules are not the whole program. The result belongs to `context_ref`.
 ZIG_EXTERN_C bool ZigLLVMLinkParts(LLVMContextRef context_ref, const char *const *bitcode, const size_t *bitcode_len,
-    size_t n, LLVMModuleRef *module_out, char **error_message);
+    size_t n, bool internalize, LLVMModuleRef *module_out, char **error_message);
 
 ZIG_EXTERN_C LLVMTargetMachineRef ZigLLVMCreateTargetMachine(LLVMTargetRef T, const char *Triple,
     const char *CPU, const char *Features, LLVMCodeGenOptLevel Level, LLVMRelocMode Reloc,

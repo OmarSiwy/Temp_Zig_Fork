@@ -48,6 +48,7 @@ pub const Context = opaque {
         bitcode: [*]const [*]const u8,
         bitcode_len: [*]const usize,
         n: usize,
+        internalize: bool,
         OutModule: **Module,
         ErrorMessage: *[*:0]const u8,
     ) bool;
