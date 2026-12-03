@@ -2614,6 +2614,183 @@ pub fn ensureTotalCapacityPrecise(mf: *MappedFile, new_capacity: usize) Error!vo
     };
 }
 
+/// Relinks the floating children of `parent_ni` into the order given by `order`, which must be a
+/// permutation of them. Header and footer children keep their places.
+///
+/// Only the sibling list changes. Offsets are stale until `compact` runs, which must be the next
+/// layout operation. Splitting the two lets a caller reorder every parent and then move all of the
+/// bytes once.
+pub fn permuteChildren(
+    mf: *MappedFile,
+    gpa: Allocator,
+    parent_ni: Node.Index,
+    order: []const Node.Index,
+) Allocator.Error!void {
+    mf.nodes_lock.assertUnlocked();
+
+    const last_header_oni = parent_ni.lastHeader(mf);
+    const first_footer_oni = parent_ni.firstFooter(mf);
+
+    var floating_len: usize = 0;
+    var child_oni = if (last_header_oni.unwrap()) |ni| ni.next(mf) else parent_ni.first(mf);
+    while (child_oni != first_footer_oni) : (child_oni = child_oni.unwrap().?.next(mf)) {
+        floating_len += 1;
+    }
+    assert(order.len == floating_len);
+    if (order.len == 0) return;
+
+    // Every `setNext` below appends at most one update, so none of them can fail half way through.
+    try mf.updates.ensureUnusedCapacity(gpa, order.len + 1);
+
+    var prev_oni = last_header_oni;
+    for (order) |ni| {
+        assert(ni.parent(mf) == parent_ni.toOptional());
+        assert(ni.position(mf) == .floating);
+        ni.get(mf).prev = prev_oni;
+        if (prev_oni.unwrap()) |prev_ni| {
+            try prev_ni.setNext(gpa, mf, .wrap(ni));
+        } else {
+            parent_ni.get(mf).first = .wrap(ni);
+        }
+        prev_oni = .wrap(ni);
+    }
+    const last_ni = order[order.len - 1];
+    try last_ni.setNext(gpa, mf, first_footer_oni);
+    if (first_footer_oni.unwrap()) |footer_ni| {
+        footer_ni.get(mf).prev = .wrap(last_ni);
+    } else {
+        parent_ni.get(mf).last = .wrap(last_ni);
+    }
+
+    // A node listed twice had its `prev` overwritten by the second visit.
+    prev_oni = last_header_oni;
+    for (order) |ni| {
+        assert(ni.prev(mf) == prev_oni);
+        prev_oni = .wrap(ni);
+    }
+}
+
+const PackedLocation = struct { offset: u64, size: u64 };
+
+/// Lays out the whole file again from nothing but the tree: child order, alignments, and the sizes
+/// of leaf nodes. Children are packed in order, and every non-leaf node (including the root) gets
+/// the smallest size which fits its children. Bytes which belong to no leaf become zero. So two
+/// files with equal trees have equal bytes, however their nodes were added, grown, and moved.
+///
+/// Every node whose offset or size changes is marked as moved or resized.
+pub fn compact(mf: *MappedFile, gpa: Allocator) Error!void {
+    mf.nodes_lock.assertUnlocked();
+    assert(mf.writers.first == null);
+
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    const root: Node.Index = .root;
+    if (root.first(mf) == .none) return;
+    _, const old_size = root.location(mf).resolve(mf);
+
+    const locations = try gpa.alloc(PackedLocation, mf.nodes.items.len);
+    defer gpa.free(locations);
+    const new_size = mf.packNode(locations, root);
+    assert(root.alignment(mf).check(new_size));
+
+    // ponytail: holds a second copy of the file while moving, because nodes may swap places. Move
+    // along permutation cycles instead if that ever sets the peak memory of a link.
+    const old_bytes = try gpa.dupe(u8, mf.memory_map.memory[0..@intCast(old_size)]);
+    defer gpa.free(old_bytes);
+
+    if (new_size > old_size) try mf.growNode(gpa, root, new_size, .{
+        .exact_size = true,
+        .move_footers = false, // `placeChildren` does that
+    });
+    @memset(mf.memory_map.memory[0..@intCast(@max(old_size, new_size))], 0);
+    try mf.placeChildren(gpa, locations, old_bytes, root, 0, 0);
+
+    if (new_size < old_size) {
+        mf.memory_map.write(mf.io) catch |err| {
+            mf.io_err = switch (err) {
+                error.Canceled => |e| return e,
+                error.WouldBlock => error.Unexpected, // file was not opened as non-blocking
+                error.NotOpenForWriting => error.Unexpected, // we definitely opened the file for writing
+                else => |e| e,
+            };
+            return error.MappedFileIo;
+        };
+        mf.memory_map.file.setLength(mf.io, new_size) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| {
+                mf.io_err = e;
+                return error.MappedFileIo;
+            },
+        };
+        try root.setLocation(gpa, mf, 0, new_size);
+    }
+}
+
+/// Computes the packed location of every node below `ni`, and returns the packed size of `ni`.
+/// Recursion depth is the depth of the node tree, which is under 10 in every linker.
+fn packNode(mf: *const MappedFile, locations: []PackedLocation, ni: Node.Index) u64 {
+    const alignment = ni.alignment(mf);
+    if (ni.first(mf) == .none) {
+        _, const size = ni.location(mf).resolve(mf);
+        assert(alignment.check(size));
+        return size;
+    }
+    var end: u64 = 0;
+    var child_oni = ni.first(mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
+        const child_size = mf.packNode(locations, child_ni);
+        const child_offset = switch (child_ni.position(mf)) {
+            .header, .footer => end,
+            .floating => child_ni.alignment(mf).forward(end),
+        };
+        locations[@backingInt(child_ni)] = .{ .offset = child_offset, .size = child_size };
+        end = child_offset + child_size;
+    }
+    const size = alignment.forward(end);
+    // Footers end where the parent ends.
+    child_oni = ni.last(mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.prev(mf)) {
+        if (child_ni.position(mf) != .footer) break;
+        locations[@backingInt(child_ni)].offset += size - end;
+    }
+    return size;
+}
+
+/// Recursion depth is bounded as in `packNode`.
+fn placeChildren(
+    mf: *MappedFile,
+    gpa: Allocator,
+    locations: []const PackedLocation,
+    old_bytes: []const u8,
+    parent_ni: Node.Index,
+    old_parent_offset: u64,
+    new_parent_offset: u64,
+) Allocator.Error!void {
+    var child_oni = parent_ni.first(mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
+        const new = locations[@backingInt(child_ni)];
+        const old_offset, const old_size = child_ni.location(mf).resolve(mf);
+        const old_file_offset = old_parent_offset + old_offset;
+        const new_file_offset = new_parent_offset + new.offset;
+        try child_ni.setLocation(gpa, mf, new.offset, new.size);
+        if (child_ni.first(mf) == .none) {
+            assert(new.size == old_size);
+            @memcpy(
+                mf.memory_map.memory[@intCast(new_file_offset)..][0..@intCast(new.size)],
+                old_bytes[@intCast(old_file_offset)..][0..@intCast(new.size)],
+            );
+        } else try mf.placeChildren(
+            gpa,
+            locations,
+            old_bytes,
+            child_ni,
+            old_file_offset,
+            new_file_offset,
+        );
+    }
+}
+
 fn verify(mf: *MappedFile) void {
     const root = Node.Index.root.get(mf);
     assert(root.parent == .none);
@@ -2893,5 +3070,98 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
                 try std.testing.expectEqual(~@backingInt(ni), footer);
             }
         }
+    }
+}
+
+test "permuteChildren and compact match the obvious layout" {
+    for (0..64) |seed| try checkPermuteAgainstObvious(seed);
+}
+test "fuzz permuteChildren and compact" {
+    try std.testing.fuzz({}, fuzzOnePermute, .{});
+}
+fn fuzzOnePermute(_: void, smith: *std.testing.Smith) anyerror!void {
+    try checkPermuteAgainstObvious(smith.value(u64));
+}
+/// Builds a parent node whose children were added and grown in a random order, then puts them in a
+/// random order. The bytes must equal those of a plain buffer to which the same children are
+/// appended one by one in the final order.
+fn checkPermuteAgainstObvious(seed: u64) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var tmp_file = try tmp_dir.dir.createFile(io, "test.mf", .{ .read = true });
+    defer tmp_file.close(io);
+
+    var mf: MappedFile = .init;
+    defer mf.deinit(gpa);
+    try mf.map(gpa, io, tmp_file);
+
+    const root: Node.Index = .root;
+    const parent_ni = try root.addFloatingChild(gpa, &mf, .{ .alignment = .@"16" });
+    const header_ni = try parent_ni.addOnlyHeaderChild(gpa, &mf, .{ .size = random.uintAtMost(u64, 40) });
+    const footer_ni = try parent_ni.addOnlyFooterChild(gpa, &mf, .{ .size = random.uintAtMost(u64, 40) });
+    @memset(header_ni.slice(&mf), 0xfe);
+    @memset(footer_ni.slice(&mf), 0xff);
+
+    var buffer: [24]Node.Index = undefined;
+    const children = buffer[0..random.uintAtMost(usize, buffer.len)];
+    for (children, 1..) |*child_ni, fill| {
+        const alignment: Alignment = .fromLog2Units(random.uintAtMost(u6, 6));
+        child_ni.* = try parent_ni.addFloatingChild(gpa, &mf, .{ .alignment = alignment });
+        // Grow in two steps, so that some nodes move and leave holes behind.
+        for (0..2) |_| {
+            _, const size = child_ni.location(&mf).resolve(&mf);
+            const grown = alignment.forward(size + random.uintAtMost(u64, 5000));
+            try child_ni.resizeLeaf(gpa, &mf, grown);
+            @memset(child_ni.slice(&mf), @intCast(fill));
+            const other = random.uintLessThan(usize, fill);
+            const other_ni = children[other];
+            _, const other_size = other_ni.location(&mf).resolve(&mf);
+            try other_ni.resizeLeaf(gpa, &mf, other_ni.alignment(&mf).forward(other_size + 64));
+            @memset(other_ni.slice(&mf), @intCast(other + 1));
+        }
+    }
+    mf.verify();
+
+    // Forget the updates made while building, to see only those of the calls under test.
+    while (mf.updates.pop()) |ni| {
+        ni.cleanUpdated(&mf);
+        _ = ni.cleanMoved(&mf);
+        _ = ni.cleanResized(&mf);
+        _ = ni.cleanNextMoved(&mf);
+    }
+
+    const old_offsets = try gpa.alloc(u64, children.len);
+    defer gpa.free(old_offsets);
+    random.shuffle(Node.Index, children);
+
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(gpa);
+    try expected.appendSlice(gpa, header_ni.sliceConst(&mf));
+    for (children, old_offsets) |child_ni, *old_offset| {
+        old_offset.*, _ = child_ni.location(&mf).resolve(&mf);
+        while (!child_ni.alignment(&mf).check(expected.items.len)) try expected.append(gpa, 0);
+        try expected.appendSlice(gpa, child_ni.sliceConst(&mf));
+    }
+    const footer = footer_ni.sliceConst(&mf);
+    while (!Alignment.@"16".check(expected.items.len + footer.len)) try expected.append(gpa, 0);
+    try expected.appendSlice(gpa, footer);
+
+    try mf.permuteChildren(gpa, parent_ni, children);
+    try mf.compact(gpa);
+    mf.verify();
+
+    try std.testing.expectEqualSlices(u8, expected.items, parent_ni.sliceConst(&mf));
+    try std.testing.expectEqual(
+        mf.flags.block_size.forward(expected.items.len),
+        root.location(&mf).resolve(&mf)[1],
+    );
+    for (children, old_offsets) |child_ni, old_offset| {
+        const offset, _ = child_ni.location(&mf).resolve(&mf);
+        if (offset != old_offset) try std.testing.expect(child_ni.hasMoved(&mf));
     }
 }
