@@ -259,6 +259,7 @@ fn nsSince(io: Io, start: Io.Timestamp) u64 {
 pub fn beginUpdate(zcu: *Zcu) void {
     for (zcu.sema.threads) |*t| t.identities.clearRetainingCapacity();
     zcu.sema.linker_identities.clearRetainingCapacity();
+    zcu.intern_pool.name_clashes.update = zcu.generation;
 }
 
 pub fn thread(zcu: *Zcu, tid: Zcu.PerThread.Id) *Thread {
