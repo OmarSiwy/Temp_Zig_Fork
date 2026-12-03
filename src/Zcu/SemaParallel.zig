@@ -312,8 +312,12 @@ pub const State = struct {
     /// table and time-report counters. A leaf lock.
     side_mutex: Io.Mutex = .init,
 
+    /// `Zcu.reset` calls this before every update of a build that is not incremental, so the threads
+    /// of the previous update are dropped here.
     pub fn init(s: *State, gpa: Allocator, config: Config, thread_ids: usize) Allocator.Error!void {
-        assert(s.threads.len == 0);
+        for (s.threads) |*t| t.deinit(gpa);
+        gpa.free(s.threads);
+        s.threads = &.{};
         s.config = config;
         s.threads = try gpa.alloc(Thread, thread_ids);
         for (s.threads) |*t| t.* = .{};
