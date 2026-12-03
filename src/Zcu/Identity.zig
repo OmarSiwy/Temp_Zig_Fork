@@ -21,11 +21,16 @@
 //! - Everything else: a tag, then each field, recursively. Strings are hashed with their length,
 //!   so that the names `ab`, `c` and the names `a`, `bc` differ.
 //!
+//! An identity covers the whole value, at any depth, and does not depend on what is in the cache.
+//! The walk ends: everything a key refers to was interned before it, except an inferred error set
+//! and its function, which refer to each other and have a rule of their own above.
+//!
 //! `--name-hash-seed` changes every identity, to get out of a 64-bit collision that
 //! `NameClashTable` found.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 const Wyhash = std.hash.Wyhash;
 
 const Zcu = @import("../Zcu.zig");
@@ -33,31 +38,40 @@ const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const SemaParallel = Zcu.SemaParallel;
 
-/// Deep enough for any real type; past it the remaining structure is summarized by a constant.
-/// ponytail: comptime pointer chains longer than this whose links hold equal content get equal
-/// identities, which `NameClashTable` then reports. Hash bottom-up if a real program needs it.
-const max_depth = 512;
+/// Bounds the native stack only: from this depth on, `deepIdentity` uses a list instead of recursion.
+/// Identities do not depend on it. Few values other than comptime linked lists are this deep.
+const max_depth = 64;
 
 /// Identities computed so far, used by one thread at a time.
 pub const Cache = std.AutoHashMapUnmanaged(Index, u64);
 
 const Ctx = struct {
     zcu: *Zcu,
-    /// `null` to compute without a cache (and without allocating), for callers that only have a
-    /// `*const Zcu`, such as type-name printers.
-    cache: ?*Cache,
-    depth: u32,
+    /// Allocates `cache` and `missing`.
+    gpa: Allocator,
+    /// Holds only complete identities.
+    cache: *Cache,
+    depth: u32 = 0,
+    /// Set inside `deepIdentity`. A value that is not in the cache is then added here instead of
+    /// being hashed, and the hash of whatever refers to it is thrown away.
+    missing: ?*std.ArrayList(Index) = null,
 
     fn ip(c: Ctx) *InternPool {
         return &c.zcu.intern_pool;
     }
 
     fn deeper(c: Ctx) Ctx {
-        return .{ .zcu = c.zcu, .cache = c.cache, .depth = c.depth + 1 };
+        var inner = c;
+        inner.depth += 1;
+        return inner;
     }
 
     fn fromThread(pt: Zcu.PerThread) Ctx {
-        return .{ .zcu = pt.zcu, .cache = &SemaParallel.thread(pt.zcu, pt.tid).identities, .depth = 0 };
+        return .{ .zcu = pt.zcu, .gpa = pt.zcu.gpa, .cache = &SemaParallel.thread(pt.zcu, pt.tid).identities };
+    }
+
+    fn fromLinker(zcu: *Zcu) Ctx {
+        return .{ .zcu = zcu, .gpa = zcu.gpa, .cache = &zcu.sema.linker_identities };
     }
 };
 
@@ -71,7 +85,7 @@ pub fn ofValue(pt: Zcu.PerThread, index: Index) Allocator.Error!u64 {
 pub fn ofUnfinishedType(pt: Zcu.PerThread, index: Index) Allocator.Error!u64 {
     const c: Ctx = .fromThread(pt);
     const id = try valueIdentity(c, index);
-    _ = c.cache.?.remove(index);
+    _ = c.cache.remove(index);
     return id;
 }
 
@@ -79,17 +93,34 @@ pub fn ofUnfinishedType(pt: Zcu.PerThread, index: Index) Allocator.Error!u64 {
 /// runs linker code (the link task, then the main thread once that task has ended), so it has a
 /// cache of its own and never touches the cache of an analysis thread.
 pub fn ofValueInLinker(zcu: *Zcu, index: Index) Allocator.Error!u64 {
-    return valueIdentity(.{ .zcu = zcu, .cache = &zcu.sema.linker_identities, .depth = 0 }, index);
+    return valueIdentity(.fromLinker(zcu), index);
 }
 
-/// Like `ofValue`, without a cache. Never allocates. For printers that have no `PerThread`.
-pub fn ofValueUncached(zcu: *const Zcu, index: Index) u64 {
-    return valueIdentity(.{ .zcu = @constCast(zcu), .cache = null, .depth = 0 }, index) catch unreachable;
+/// Like `ofNav`, for linker code. See `ofValueInLinker`.
+pub fn ofNavInLinker(zcu: *Zcu, nav: InternPool.Nav.Index) Allocator.Error!u64 {
+    return navIdentity(.fromLinker(zcu), nav);
 }
 
-/// Like `ofNav`, without a cache. Never allocates.
-pub fn ofNavUncached(zcu: *const Zcu, nav: InternPool.Nav.Index) u64 {
-    return navIdentity(.{ .zcu = @constCast(zcu), .cache = null, .depth = 0 }, nav) catch unreachable;
+/// Like `ofValue`, for printers, which run on any thread and have no `PerThread`. Keeps nothing
+/// between calls. Allocates only if the value has many parts.
+pub fn ofValueUncached(zcu: *const Zcu, index: Index) Allocator.Error!u64 {
+    return uncached(zcu, valueIdentity, index);
+}
+
+/// Like `ofNav`, for printers. See `ofValueUncached`.
+pub fn ofNavUncached(zcu: *const Zcu, nav: InternPool.Nav.Index) Allocator.Error!u64 {
+    return uncached(zcu, navIdentity, nav);
+}
+
+/// Calls `identity` with a cache that lives for this call. Without one, a value that refers to the
+/// same part many times would take exponential time.
+fn uncached(zcu: *const Zcu, comptime identity: anytype, index: anytype) Allocator.Error!u64 {
+    var buffer: [2048]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&buffer, zcu.gpa);
+    const gpa = bfa.allocator();
+    var cache: Cache = .empty;
+    defer cache.deinit(gpa);
+    return identity(.{ .zcu = @constCast(zcu), .gpa = gpa, .cache = &cache }, index);
 }
 
 /// Identity of a declaration.
@@ -110,9 +141,45 @@ pub fn hasher(zcu: *const Zcu, kind: u64) Wyhash {
 
 fn valueIdentity(c: Ctx, index: Index) Allocator.Error!u64 {
     if (index == .none) return 0x6e6f6e65; // "none"
-    if (c.depth >= max_depth) return 0x64656570; // "deep"
-    if (c.cache) |m| if (m.get(index)) |id| return id;
+    if (c.cache.get(index)) |id| return id;
+    if (c.missing) |missing| {
+        try missing.append(c.gpa, index);
+        return 0; // not used, see `Ctx.missing`
+    }
+    if (c.depth >= max_depth) return deepIdentity(c, index);
+    const id = try hashValue(c, index);
+    try c.cache.put(c.gpa, index, id);
+    return id;
+}
 
+/// Same result as `hashValue`, without recursion. Hashes a value up to twice: once to find the parts
+/// whose identities are missing, and again when they are known.
+fn deepIdentity(c: Ctx, index: Index) Allocator.Error!u64 {
+    @branchHint(.cold);
+    assert(c.missing == null);
+    var todo: std.ArrayList(Index) = .empty;
+    defer todo.deinit(c.gpa);
+    var inner = c;
+    inner.missing = &todo;
+
+    try todo.append(c.gpa, index);
+    while (todo.items.len > 0) { // ends because values have no cycles, see the top of this file
+        const len = todo.items.len;
+        const top = todo.items[len - 1];
+        // The same value can be in the list more than once.
+        if (!c.cache.contains(top)) {
+            const id = try hashValue(inner, top);
+            if (todo.items.len > len) continue; // its parts first, then `top` again
+            try c.cache.put(c.gpa, top, id);
+        }
+        assert(todo.items.len == len);
+        todo.items.len = len - 1;
+    }
+    return c.cache.get(index).?;
+}
+
+/// Hashes the key of `index`. Parts of it go through `valueIdentity`.
+fn hashValue(c: Ctx, index: Index) Allocator.Error!u64 {
     const ip = c.ip();
     const inner = c.deeper();
     var h = hasher(c.zcu, 0);
@@ -151,9 +218,7 @@ fn valueIdentity(c: Ctx, index: Index) Allocator.Error!u64 {
         .memoized_call => unreachable, // never a value
         inline else => |payload| try hashAny(inner, &h, payload),
     }
-    const id = h.final();
-    if (c.cache) |m| try m.put(c.zcu.gpa, index, id);
-    return id;
+    return h.final();
 }
 
 /// A function is named by where it is declared; a generic instance also by its arguments.

@@ -12596,7 +12596,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
 ///
 /// Covered: the order of sections, input sections, and declarations, the sizes of nodes, the GOT,
 /// and segment addresses. `Zcu.SemaParallel.reproducibleSupported` says what is not covered.
-fn canonicalize(elf: *Elf, arena: std.mem.Allocator, zcu: *const Zcu) Error!void {
+fn canonicalize(elf: *Elf, arena: std.mem.Allocator, zcu: *Zcu) Error!void {
     // Relocatables and archives are not covered (their relocation sections follow arrival order).
     if (elf.archive != null or elf.ehdrType() == .REL) return;
 
@@ -12727,7 +12727,7 @@ const NodeSortKey = struct {
     }
 };
 
-fn nodeSortKey(elf: *const Elf, zcu: *const Zcu, ni: MappedFile.Node.Index) NodeSortKey {
+fn nodeSortKey(elf: *const Elf, zcu: *Zcu, ni: MappedFile.Node.Index) Error!NodeSortKey {
     const ip = &zcu.intern_pool;
     const node = elf.getNode(ni);
     const nav_index: InternPool.Nav.Index = switch (node) {
@@ -12794,7 +12794,7 @@ fn nodeSortKey(elf: *const Elf, zcu: *const Zcu, ni: MappedFile.Node.Index) Node
         },
         .key = .{
             .bytes = ip.getNav(nav_index).fqn.toSlice(ip),
-            .identity = Zcu.Identity.ofNavUncached(zcu, nav_index),
+            .identity = try Zcu.Identity.ofNavInLinker(zcu, nav_index),
             .index = @backingInt(ni),
         },
     };
@@ -12805,7 +12805,7 @@ fn nodeSortKey(elf: *const Elf, zcu: *const Zcu, ni: MappedFile.Node.Index) Node
 fn sortChildNodes(
     elf: *Elf,
     arena: std.mem.Allocator,
-    zcu: *const Zcu,
+    zcu: *Zcu,
     parent_ni: MappedFile.Node.Index,
 ) Error!void {
     var keys: std.ArrayList(NodeSortKey) = .empty;
@@ -12813,7 +12813,7 @@ fn sortChildNodes(
     var child_oni = parent_ni.first(&elf.mf);
     while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(&elf.mf)) {
         if (child_ni.position(&elf.mf) != .floating) continue;
-        try keys.append(arena, elf.nodeSortKey(zcu, child_ni));
+        try keys.append(arena, try elf.nodeSortKey(zcu, child_ni));
     }
     if (keys.items.len < 2) return;
 
@@ -12835,7 +12835,7 @@ fn symbolName(elf: *const Elf, sym_index: Symbol.Index) []const u8 {
 /// Puts GOT entries into the order of the symbols they serve. Code finds its entry by looking up
 /// `elf.got` whenever a relocation is applied, so marking `.got` as moved, which re-applies every
 /// relocation in `elf.got_relocs`, is enough to make code use the new positions.
-fn sortGot(elf: *Elf, arena: std.mem.Allocator, zcu: *const Zcu) Error!void {
+fn sortGot(elf: *Elf, arena: std.mem.Allocator, zcu: *Zcu) Error!void {
     const gpa = elf.base.comp.gpa;
     const ip = &zcu.intern_pool;
 
@@ -12869,7 +12869,7 @@ fn sortGot(elf: *Elf, arena: std.mem.Allocator, zcu: *const Zcu) Error!void {
                 break :local switch (elf.getNode(ni)) {
                     .nav => |nmi| .{
                         ip.getNav(nmi.nav(elf)).fqn.toSlice(ip),
-                        Zcu.Identity.ofNavUncached(zcu, nmi.nav(elf)),
+                        try Zcu.Identity.ofNavInLinker(zcu, nmi.nav(elf)),
                     },
                     .uav, .lazy_code, .lazy_const_data => .{ name, 0 },
                     // Local symbols of link inputs, which are loaded before any declaration.

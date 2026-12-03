@@ -41,6 +41,9 @@ pub const Config = struct {
     /// `--name-hash-seed` (#8): changes every content hash in a made-up name, to get out of a
     /// hash collision that `Zcu.NameClashTable` reported.
     name_hash_seed: u64 = 0,
+    /// Debugging aid (#8): give every reified type the same `type_hash`, to test that
+    /// `Sema.checkReified` notices. Only Debug compilers have that check, and this option.
+    reify_hash_collide: bool = false,
 };
 
 /// Output paths that can put their output into a fixed order at flush (#12). The new Mach-O linker

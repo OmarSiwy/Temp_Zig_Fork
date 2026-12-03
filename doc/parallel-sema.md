@@ -43,6 +43,7 @@ orders and 6 runs with 4 threads.
 | `--debug-defer-every=K` | Defers every K-th unit to the serial tail, to exercise the retry path. |
 | `--debug-sema-stats` | Prints per-thread counts: units per kind, claims, waits, deferrals, idle time, done-bit hits and lock wait times. |
 | `--debug-parallel-update-min=N` | Later incremental updates use threads only if at least N units are outdated (default 256). |
+| `--debug-reify-hash-collide` | Debug compilers only. Gives all reified types the same hash, to test the check for merged types (`checkReified` in `src/Sema.zig`). |
 
 ## Other flags
 

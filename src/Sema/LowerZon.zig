@@ -133,8 +133,11 @@ fn lowerExprAnonResTy(self: *LowerZon, node: Zoir.Node.Index) CompileError!Inter
                     var hasher: Sema.TypeHasher = .init(pt);
                     hasher.h.update(std.mem.asBytes(&node));
                     try hasher.slice(elems);
-                    // ZOIR string indices are local to the file, so they are already stable.
-                    hasher.h.update(std.mem.sliceAsBytes(init.names));
+                    // Not the string indices: after an edit the same index can be another name.
+                    for (init.names) |name| {
+                        const bytes = name.get(self.zoir);
+                        hasher.h.update(bytes[0 .. bytes.len + 1]); // with the sentinel
+                    }
                     break :hash hasher.final();
                 },
                 .fields_len = @intCast(init.names.len),
@@ -144,7 +147,19 @@ fn lowerExprAnonResTy(self: *LowerZon, node: Zoir.Node.Index) CompileError!Inter
                 .any_field_aligns = false,
                 .bitpack_backing_int_type = .none,
             })) {
-                .existing => |ty| .fromInterned(ty),
+                .existing => |existing| ty: {
+                    if (Sema.check_reified) {
+                        const fields = try self.sema.arena.alloc(Sema.ReifiedField, elems.len);
+                        for (fields, init.names, elems) |*field, name, elem| field.* = .{
+                            .name = try ip.getOrPutString(gpa, io, pt.tid, name.get(self.zoir), .no_embedded_nulls),
+                            .ty = ip.typeOf(elem),
+                            .value = elem,
+                            .is_comptime = true,
+                        };
+                        Sema.checkReified(pt.zcu, existing, .{}, fields);
+                    }
+                    break :ty .fromInterned(existing);
+                },
                 .wip => |wip| ty: {
                     errdefer wip.cancel(ip, pt.tid);
                     const block = self.block;
