@@ -31,6 +31,9 @@ global_error_set: GlobalErrorSet,
 /// a shard the other needs. While analysis threads run, these two functions take this mutex first,
 /// so at most one thread holds more than one shard lock (issue #7).
 multi_key_mutex: Io.Mutex = .init,
+/// Set while analysis threads run on this pool (`Zcu.SemaParallel.runWorkers`). Per pool: the pools
+/// of compiler-rt and the like are used at the same time, each by one analysis thread.
+parallel_active: bool = false,
 /// Threads waiting for a container type another thread is still building (issue #6).
 wip_wait: struct {
     waiters: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
@@ -9027,9 +9030,6 @@ const building_namespace: NamespaceIndex = @fromBackingInt(std.math.maxInt(u32))
 /// with `wip_depth > 0` must not block waiting for another thread (rule W1, issue #6).
 pub threadlocal var wip_depth: u32 = 0;
 
-/// Set while parallel semantic analysis runs (`Zcu.SemaParallel.runWorkers`).
-pub var parallel_active: bool = false;
-
 /// Whether the container type `index` is complete: `true` if finished, `false` if its builder
 /// cancelled it, `null` if it is still being built.
 fn typeFinished(ip: *const InternPool, index: Index) ?bool {
@@ -9503,8 +9503,8 @@ pub fn getFuncDeclIes(
     key: GetFuncDeclIesKey,
 ) Allocator.Error!Index {
     // Holds up to four shard locks at once; see `multi_key_mutex`.
-    if (parallel_active) ip.multi_key_mutex.lockUncancelable(io);
-    defer if (parallel_active) ip.multi_key_mutex.unlock(io);
+    if (ip.parallel_active) ip.multi_key_mutex.lockUncancelable(io);
+    defer if (ip.parallel_active) ip.multi_key_mutex.unlock(io);
     // Validate input parameters.
     assert(key.bare_return_type != .none);
     for (key.param_types) |param_type| assert(param_type != .none);
@@ -9811,8 +9811,8 @@ fn getFuncInstanceIes(
     arg: GetFuncInstanceKey,
 ) Allocator.Error!Index {
     // Holds up to four shard locks at once; see `multi_key_mutex`.
-    if (parallel_active) ip.multi_key_mutex.lockUncancelable(io);
-    defer if (parallel_active) ip.multi_key_mutex.unlock(io);
+    if (ip.parallel_active) ip.multi_key_mutex.lockUncancelable(io);
+    defer if (ip.parallel_active) ip.multi_key_mutex.unlock(io);
     // Validate input parameters.
     assert(arg.inferred_error_set);
     assert(arg.bare_return_type != .none);
@@ -10073,7 +10073,7 @@ pub fn remove(ip: *InternPool, tid: Zcu.PerThread.Id, index: Index) void {
 
     // While analysis threads run, another thread may hold `index` from a lookup of a type that is
     // being built, so the slot must not be reused (issue #6).
-    if (unwrapped_index.tid == tid and !parallel_active) {
+    if (unwrapped_index.tid == tid and !ip.parallel_active) {
         const items_len = &ip.getLocal(unwrapped_index.tid).mutate.items.len;
         if (unwrapped_index.index == items_len.* - 1) {
             // Happy case - we can just drop the item without affecting any other indices.

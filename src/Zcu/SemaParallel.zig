@@ -880,10 +880,10 @@ pub fn runWorkers(pt: Zcu.PerThread, worker_count: u32, run: UnitRunner) (Alloca
     s.active = true;
     s.done = false;
     s.in_flight = 0;
-    InternPool.parallel_active = true;
+    zcu.intern_pool.parallel_active = true;
     defer { // runs after the workers have stopped
         s.active = false;
-        InternPool.parallel_active = false;
+        zcu.intern_pool.parallel_active = false;
         // The serial code after this point only knows deferred claims (`beginUnit`). For every other
         // unit the outdated sets and the recorded failures say what to do, as with one thread.
         s.claims.clearRetainingCapacity();
