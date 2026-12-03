@@ -46,19 +46,43 @@ pub const Config = struct {
     reify_hash_collide: bool = false,
 };
 
-/// Output paths that can put their output into a fixed order at flush (#12). The new Mach-O linker
-/// and the LLVM path are listed in HANDOFF.md as remaining work.
+/// One switch per output path whose fixed order was written but has never been run (#12). Each is
+/// off, so that only `-ofmt=c` is reproducible, as before. Turn one on after its check passes.
+pub const reproducible_enabled = struct {
+    /// The LLVM backend, linked by LLD (ELF, COFF, Wasm) or by the old Mach-O linker. Rests on
+    /// every LLVM part being sorted before it is compiled (`ZigLLVMLinkParts`, `sortModule`).
+    /// Checks: `test/llvm_parts/run.sh` ("same bytes on every run"), `ci/macho-repro.sh`.
+    pub const llvm = false;
+    /// A self-hosted backend with the new ELF linker, for a static, stripped, non-PIE executable.
+    /// Rests on `Elf2.canonicalize`, `Elf2.sortSymtab`, `Elf2.sortShdrs` and the held link inputs
+    /// of `link.Queue`. Check: `test/elf_repro/run.sh`.
+    pub const elf2_static = false;
+};
+
+/// Whether this configuration can put its output into an order that does not depend on thread
+/// timing (#12). An explicit `-freproducible` is an error where it cannot, and the default of the
+/// flag (`Zcu.reset`) is on only where it can.
 ///
-/// `.elf` is off, although `Elf2.canonicalize` and `Elf2.sortSymtab` exist. These tables still
-/// follow arrival order:
-/// * `.dynsym`, `.dynstr`, `.hash`, `.gnu.version*`, `.plt`, `.got.plt`, `.rela.plt`, `.rela.dyn`
-/// * relocation sections and symbols of relocatables and archives
-/// * section indices and `.shstrtab`, for sections which a `linksection` creates
-/// * everything in debug info except the order of functions and globals
-/// * link inputs, when several C objects finish compiling in a different order
-/// So only a static, stripped, non-PIE executable without C sources can be byte-identical.
-pub fn reproducibleSupported(ofmt: std.Target.ObjectFormat) bool {
-    return ofmt == .c;
+/// Not covered, whatever the switches say:
+/// * incremental builds (the callers check that);
+/// * the new ELF linker with anything dynamic, a PIE included. `.dynsym`, `.dynstr`, `.hash`,
+///   `.gnu.version*`, `.plt`, `.got.plt`, `.rela.plt` and `.rela.dyn` follow arrival order, and
+///   the sizes of five of them depend on what was added and removed on the way (HANDOFF.md, P11);
+/// * the new ELF linker with debug information, relocatables and archives;
+/// * the old ELF linker, the COFF and Wasm linkers, and the new Mach-O linker;
+/// * error names that exist only at comptime, whose integers depend on analysis order
+///   (difference 1 in doc/parallel-sema.md).
+pub fn reproducibleSupported(config: *const Compilation.Config, ofmt: std.Target.ObjectFormat) bool {
+    if (ofmt == .c) return true;
+    if (config.use_llvm) {
+        if (!reproducible_enabled.llvm) return false;
+        if (config.use_lld) return true;
+        return ofmt == .macho and !config.use_new_linker;
+    }
+    if (!reproducible_enabled.elf2_static) return false;
+    if (ofmt != .elf or !config.use_new_linker) return false;
+    if (config.output_mode != .Exe or config.link_mode != .static or config.pie) return false;
+    return config.debug_format == .strip;
 }
 
 pub const Order = union(enum) {

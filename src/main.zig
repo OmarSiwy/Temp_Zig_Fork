@@ -3708,10 +3708,13 @@ fn buildOutputType(
     };
 
     const incremental = create_module.resolved_options.incremental;
-    if (sema_config.reproducible == true and sema_config.threads > 1) {
-        if (!Zcu.SemaParallel.reproducibleSupported(target.ofmt)) {
-            fatal("-freproducible with --sema-threads above 1 is not implemented for -ofmt={t} yet; " ++
-                "only -ofmt=c sorts its output (issue #12)", .{target.ofmt});
+    // With one analysis thread and one LLVM part, output is in upstream's order, which is fixed.
+    const timing_dependent = sema_config.threads > 1 or
+        (create_module.resolved_options.use_llvm and llvm_parts > 1);
+    if (sema_config.reproducible == true and timing_dependent) {
+        if (!Zcu.SemaParallel.reproducibleSupported(&create_module.resolved_options, target.ofmt)) {
+            fatal("-freproducible with --sema-threads or -fllvm-parts above 1 is not implemented for " ++
+                "this output yet (-ofmt={t}); see Zcu.SemaParallel.reproducibleSupported (issue #12)", .{target.ofmt});
         }
         if (incremental) fatal("-freproducible cannot be combined with -fincremental (issue #12)", .{});
     }

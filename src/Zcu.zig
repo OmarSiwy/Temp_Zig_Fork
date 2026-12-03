@@ -2998,9 +2998,11 @@ pub fn reset(zcu: *Zcu, arena: Allocator) Allocator.Error!void {
     zcu.intern_pool = .empty;
     try zcu.intern_pool.init(gpa, io, comp.thread_limit);
     try zcu.sema.init(gpa, zcu.sema.config, zcu.intern_pool.locals.len);
+    // Several LLVM parts make the output depend on thread timing with one analysis thread too:
+    // functions are then lowered on pool threads and reach each part in arrival order.
     zcu.sema.reproducible_resolved = zcu.sema.config.reproducible orelse
-        (zcu.sema.config.threads > 1 and !comp.config.incremental and
-            SemaParallel.reproducibleSupported(zcu.getTarget().ofmt));
+        ((zcu.sema.config.threads > 1 or comp.llvmPartCount() > 1) and !comp.config.incremental and
+            SemaParallel.reproducibleSupported(&comp.config, zcu.getTarget().ofmt));
 
     {
         const active = zcu.acquire();
