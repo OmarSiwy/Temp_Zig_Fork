@@ -4112,13 +4112,14 @@ pub fn getAllErrorsAlloc(comp: *Compilation) Allocator.Error!ErrorBundle {
         var sorted_failed_analysis: std.array_hash_map.Auto(InternPool.AnalUnit, *Zcu.ErrorMsg).DataList.Slice = s: {
             const SortOrder = struct {
                 zcu: *Zcu,
+                units: []const InternPool.AnalUnit,
                 errors: []const *Zcu.ErrorMsg,
                 pub fn lessThan(ctx: @This(), lhs_index: usize, rhs_index: usize) bool {
-                    return Zcu.ErrorMsg.order(
-                        ctx.errors[lhs_index],
-                        ctx.errors[rhs_index],
-                        ctx.zcu,
-                    ).compare(.lt);
+                    const by_msg = Zcu.ErrorMsg.order(ctx.errors[lhs_index], ctx.errors[rhs_index], ctx.zcu);
+                    // Instances of one generic function can fail with the same message at the same
+                    // position. Their order decides which reference trace is shown (issue #5).
+                    if (by_msg != .eq or !ctx.zcu.sema.order_independent) return by_msg == .lt;
+                    return Zcu.SemaParallel.orderUnits(ctx.zcu, ctx.units[lhs_index], ctx.units[rhs_index]) == .lt;
                 }
             };
 
@@ -4130,6 +4131,7 @@ pub fn getAllErrorsAlloc(comp: *Compilation) Allocator.Error!ErrorBundle {
 
             entries.sort(SortOrder{
                 .zcu = zcu,
+                .units = entries.items(.key),
                 .errors = entries.items(.value),
             });
             break :s entries.slice();
@@ -4240,7 +4242,15 @@ pub fn getAllErrorsAlloc(comp: *Compilation) Allocator.Error!ErrorBundle {
 
         std.mem.sort(Zcu.ErrorMsg, messages.items, zcu, struct {
             fn lessThan(zcu_inner: *Zcu, lhs: Zcu.ErrorMsg, rhs: Zcu.ErrorMsg) bool {
-                return Zcu.ErrorMsg.order(&lhs, &rhs, zcu_inner).compare(.lt);
+                const by_src = Zcu.ErrorMsg.order(&lhs, &rhs, zcu_inner);
+                // Instances of one generic function log from the same position. With
+                // `order_independent` (issue #5) the map's order means nothing, so compare the units.
+                if (by_src != .eq or !zcu_inner.sema.order_independent) return by_src == .lt;
+                return Zcu.SemaParallel.orderUnits(
+                    zcu_inner,
+                    lhs.reference_trace_root.unwrap().?,
+                    rhs.reference_trace_root.unwrap().?,
+                ) == .lt;
             }
         }.lessThan);
 
