@@ -617,7 +617,7 @@ pub fn beginUnit(pt: Zcu.PerThread, unit: AnalUnit) (Allocator.Error || error{An
         return .{ .pt = pt, .unit = unit, .result = .settled_ok, .locked = false };
     }
 
-    try releaseHeld(pt);
+    releaseHeld(pt);
     lockClaims(zcu);
     while (true) { // ends: the unit has no owner, or is settled, or `waitFor` defers this thread
         const entry = s.claims.get(unit) orelse break;
@@ -665,7 +665,7 @@ fn waitFor(pt: Zcu.PerThread, unit: AnalUnit) error{AnalysisFail}!void {
     // waiting for that type can always make progress.
     if (InternPool.wip_depth > 0) return deferTop(pt);
     // Units this thread queued may be what the owner is waiting for.
-    releaseHeld(pt) catch return deferTop(pt);
+    releaseHeld(pt);
 
     {
         s.wait_mutex.lockUncancelable(io);
@@ -808,7 +808,7 @@ pub fn noteQueued(zcu: *Zcu, unit: AnalUnit) void {
 }
 
 /// Releases units this thread queued while building types, once it is no longer building one.
-fn releaseHeld(pt: Zcu.PerThread) Allocator.Error!void {
+fn releaseHeld(pt: Zcu.PerThread) void {
     const zcu = pt.zcu;
     const t = thread(zcu, pt.tid);
     if (t.held.items.len == 0 or InternPool.wip_depth > 0) return;
@@ -931,7 +931,7 @@ fn workerLoop(pt: Zcu.PerThread, run: UnitRunner) void {
         assert(t.in_progress.count() == 0);
         t.pending.assertEmpty();
         t.deferring = false;
-        releaseHeld(pt) catch zcu.comp.setAllocFailure();
+        releaseHeld(pt);
         finished = unit;
     }
 }
