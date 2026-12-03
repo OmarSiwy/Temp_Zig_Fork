@@ -267,8 +267,9 @@ race, random edits). Write those as `test/incremental` cases and run them with
 
 ### P7 (issue #8): remaining
 
-`NameClashTable` (two identities, one name gives an error; during incremental updates append
-`_g<update>`), and the linker names (P11 step 3). The table in `Zcu/Identity.zig`'s header
+Linker names (`link.uavName`, `link.lazyName`) and `NameClashTable` are written but not yet
+compiled or run; `test/sema_order/run.sh` covers the names. The C and LLVM backends do not claim
+their names in the table. The table in `Zcu/Identity.zig`'s header
 comment is the specification. Adding a new non-exhaustive index type to the intern pool will
 fail to compile in `Identity.hashAny` on purpose: map it to an identity, or whitelist it if
 it is a plain value, as `VectorIndex` is.
