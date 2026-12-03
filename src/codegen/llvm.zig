@@ -305,8 +305,25 @@ pub const Object = struct {
         }
     }
 
+    /// Returns `name` if this part has not made it up before. Otherwise two different things have
+    /// one content hash. That is recorded, which fails the build and keeps `Compilation.flush`
+    /// from emitting anything, and the second thing gets a name of its own, so that lowering can
+    /// go on until then. The part that defines both things always sees both (`Zcu.LlvmParts`).
+    fn uniqueName(o: *Object, name: Builder.StrtabString) Allocator.Error!Builder.StrtabString {
+        if (o.builder.getGlobal(name) == null) return name;
+        const zcu = o.zcu;
+        // The builder may move its strings while it formats the new one.
+        const text = try o.gpa.dupe(u8, name.slice(&o.builder).?);
+        defer o.gpa.free(text);
+        const number = try zcu.intern_pool.name_clashes.addLlvm(zcu.gpa, zcu.comp.io, text);
+        const renamed = try o.builder.strtabStringFmt("{s}$clash{d}", .{ text, number });
+        o.assertUnusedName(renamed);
+        return renamed;
+    }
+
     /// Parts refer to each other's symbols by name, so a name must be unique in the whole ZCU. The
     /// builder would silently number a duplicate, and references would bind to the wrong one.
+    /// `uniqueName` reports the first duplicate of a name. This stops what gets past it.
     fn assertUnusedName(o: *const Object, name: Builder.StrtabString) void {
         if (o.builder.getGlobal(name) == null) return;
         std.debug.panic(
@@ -329,8 +346,7 @@ pub const Object = struct {
             const id = try Zcu.Identity.ofNav(.{ .zcu = o.zcu, .tid = o.tid }, nav_id);
             const name = try o.builder.strtabStringFmt("{s}${x:0>16}", .{ fqn, id });
             // Several extern declarations can name one symbol. They are renamed or merged at flush.
-            if (nav.getExtern(ip) == null) o.assertUnusedName(name);
-            break :name name;
+            break :name if (nav.getExtern(ip) == null) try o.uniqueName(name) else name;
         } else try o.builder.strtabString(fqn);
         gop.value_ptr.* = try o.builder.addGlobal(llvm_name, .{
             .type = .void, // placeholder
@@ -3961,13 +3977,13 @@ pub const Object = struct {
         errdefer assert(o.uav_map.remove(.{ .val = uav_val, .@"addrspace" = @"addrspace" }));
 
         const id = try o.identity(uav_val);
-        const llvm_name = if (!o.isShared())
+        const made_up_name = if (!o.isShared())
             try o.builder.strtabStringFmt("__anon_{d}", .{@backingInt(uav_val)})
         else if (@"addrspace" == .generic)
             try o.builder.strtabStringFmt("__anon_{x:0>16}", .{id})
         else
             try o.builder.strtabStringFmt("__anon_{x:0>16}_{t}", .{ id, @"addrspace" });
-        if (o.isShared()) o.assertUnusedName(llvm_name);
+        const llvm_name = if (o.isShared()) try o.uniqueName(made_up_name) else made_up_name;
         const llvm_variable = try o.builder.addVariable(llvm_name, .void, llvm_addrspace);
         gop.value_ptr.* = llvm_variable;
         if (o.owns(id)) {
@@ -4140,8 +4156,7 @@ pub const Object = struct {
         if (!o.isShared()) return o.builder.strtabStringFmt("{s}_{f}", .{ prefix, fqn.fmt(ip) });
         const id = try o.identity(enum_ty.toIntern());
         const name = try o.builder.strtabStringFmt("{s}_{f}${x:0>16}", .{ prefix, fqn.fmt(ip), id });
-        o.assertUnusedName(name);
-        return name;
+        return o.uniqueName(name);
     }
 
     pub fn getEnumTagNameFunction(o: *Object, enum_ty: Type) Allocator.Error!Builder.Function.Index {

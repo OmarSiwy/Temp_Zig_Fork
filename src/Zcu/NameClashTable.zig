@@ -8,7 +8,10 @@
 //!   its name across updates although the ZIR instruction it was hashed from may have moved, so a
 //!   new type can compute a name that an old one holds without any hash collision.
 //!
-//! Empty unless `zcu.sema.order_independent` is set.
+//! The LLVM backend does not claim its symbol names here: a part notices by itself when it makes
+//! up a name twice, and only records that (`addLlvm`).
+//!
+//! Empty unless `zcu.sema.order_independent` is set or the ZCU has several LLVM parts.
 
 const std = @import("std");
 const Io = std.Io;
@@ -27,6 +30,11 @@ update: u32 = 0,
 clashes_mutex: Io.Mutex = .init,
 /// Read without the mutex once all threads are done.
 clashes: std.ArrayList(Clash) = .empty,
+/// LLVM symbol names that one part made up for two different things, each name once. Guarded by
+/// `clashes_mutex`, and read without it once all threads are done.
+llvm: std.ArrayList([]const u8) = .empty,
+/// Number of `addLlvm` calls. Guarded by `clashes_mutex`.
+llvm_renames: u32 = 0,
 
 /// Threads meet on one shard only if they make up names at the same moment.
 const shard_count = 16;
@@ -117,9 +125,35 @@ pub fn release(t: *NameClashTable, io: Io, name: InternPool.NullTerminatedString
     }
 }
 
+/// Any thread. Records that an LLVM part made up `name` for a second thing (`Object.uniqueName` in
+/// `codegen/llvm.zig`). `Compilation` reports it as an error, and emits nothing from the parts.
+/// Returns a number that no other call returns, for the name the second thing has until then.
+pub fn addLlvm(t: *NameClashTable, gpa: Allocator, io: Io, name: []const u8) Allocator.Error!u32 {
+    t.clashes_mutex.lockUncancelable(io);
+    defer t.clashes_mutex.unlock(io);
+    for (t.llvm.items) |known| {
+        if (std.mem.eql(u8, known, name)) break;
+    } else {
+        const copy = try gpa.dupe(u8, name);
+        errdefer gpa.free(copy);
+        try t.llvm.append(gpa, copy);
+    }
+    t.llvm_renames += 1;
+    return t.llvm_renames;
+}
+
+/// Any thread. Whether `addLlvm` has recorded a name.
+pub fn anyLlvm(t: *NameClashTable, io: Io) bool {
+    t.clashes_mutex.lockUncancelable(io);
+    defer t.clashes_mutex.unlock(io);
+    return t.llvm.items.len != 0;
+}
+
 pub fn deinit(t: *NameClashTable, gpa: Allocator) void {
     for (&t.shards) |*shard| shard.owners.deinit(gpa);
     t.clashes.deinit(gpa);
+    for (t.llvm.items) |name| gpa.free(name);
+    t.llvm.deinit(gpa);
     t.* = undefined;
 }
 
@@ -165,4 +199,11 @@ test NameClashTable {
     renamed.renamed = true;
     try std.testing.expectEqual(Result.keep, try t.claim(gpa, io, renamed, a));
     try std.testing.expectEqual(1, t.clashes.items.len);
+
+    // An LLVM name is recorded once, and every call gets a number of its own.
+    try std.testing.expect(!t.anyLlvm(io));
+    try std.testing.expectEqual(1, try t.addLlvm(gpa, io, "__anon_0"));
+    try std.testing.expectEqual(2, try t.addLlvm(gpa, io, "__anon_0"));
+    try std.testing.expectEqual(1, t.llvm.items.len);
+    try std.testing.expect(t.anyLlvm(io));
 }

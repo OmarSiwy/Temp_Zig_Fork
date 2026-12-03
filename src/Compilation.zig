@@ -3453,6 +3453,10 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 };
             }
 
+            // Two things with one content hash (`Object.uniqueName`). The error is recorded, and
+            // one of them was lowered under a made-up name, so nothing may be emitted or linked.
+            if (zcu.intern_pool.name_clashes.anyLlvm(io)) return;
+
             // At this point we've emitted the IR/bitcode, so unless we're using incremental (where
             // we need to preserve state for future updates), we are allowed to free `llvm_parts`.
             // We want to do this if possible because it can sometimes significantly reduce peak RSS
@@ -3540,6 +3544,10 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             }
 
             if (zcu_obj_paths.len > 0) {
+                // The last line of defence, where `Object.assertUnusedName` used to be the only one.
+                if (zcu.intern_pool.name_clashes.anyLlvm(io)) {
+                    @panic("an LLVM symbol name clash was recorded, but the ZCU objects were emitted");
+                }
                 // Tell the linker backend about the ZCU object(s) emitted by LLVM.
                 for (zcu_obj_paths) |path| link.doPrelinkTask(comp, .{ .load_object = path });
                 // `link.Queue` has not called `prelink` because it knew we would want to send that
@@ -3590,6 +3598,9 @@ fn flushLlvmParts(
         defer active.deactivate();
         try Zcu.LlvmParts.finish(active.pt);
     }
+    // `finish` lowered the last definitions, and nothing has been emitted yet: below, each part is
+    // compiled on the task that serializes it.
+    if (zcu.intern_pool.name_clashes.anyLlvm(io)) return error.AlreadyReported;
 
     const prog_node = comp.link_prog_node.start("LLVM Emit Parts", zcu.llvm_parts.len);
     defer prog_node.end();
@@ -3663,6 +3674,8 @@ fn flushLlvmPart(
 
     const path = obj_path orelse return bitcode;
     defer gpa.free(bitcode);
+    // A clash that only `Object.flush` found, in this part or in another.
+    if (comp.zcu.?.intern_pool.name_clashes.anyLlvm(comp.io)) return error.AlreadyReported;
 
     // The threads filled this part in the order in which they got to it. Sorting it makes its object
     // file the same on every run (issue #12), for the price of writing and reading the module once
@@ -4447,6 +4460,12 @@ pub fn getAllErrorsAlloc(comp: *Compilation) Allocator.Error!ErrorBundle {
             for (sorted) |error_msg| try addModuleErrorMsg(zcu, &bundle, error_msg.*, false);
         }
         for (zcu.intern_pool.name_clashes.clashes.items) |clash| try addNameClashError(zcu, &bundle, clash);
+        for (zcu.intern_pool.name_clashes.llvm.items) |name| try bundle.addRootErrorMessage(.{
+            .msg = try bundle.printString(
+                "two different things got the LLVM symbol name '{s}'; try another '--name-hash-seed=N'",
+                .{name},
+            ),
+        });
 
         const actual_error_count = zcu.intern_pool.global_error_set.getNamesFromMainThread().len;
         if (actual_error_count > zcu.error_limit) {
