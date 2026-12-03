@@ -1107,10 +1107,16 @@ pub fn orderReportingUnits(
     b: AnalUnit,
 ) std.math.Order {
     assert(zcu.sema.order_independent);
-    by_ref: {
-        const ref_a = (refs.get(a) orelse break :by_ref) orelse break :by_ref;
-        const ref_b = (refs.get(b) orelse break :by_ref) orelse break :by_ref;
+    // Instances can be nested: the references then come from the same position in two instances of an
+    // outer function. Walk up until the positions differ.
+    var unit_a = a;
+    var unit_b = b;
+    while (unit_a != unit_b) { // ends: a reference chain leads to an analysis root
+        const ref_a = (refs.get(unit_a) orelse break) orelse break;
+        const ref_b = (refs.get(unit_b) orelse break) orelse break;
         if (ref_a.src.order(ref_b.src, zcu).differ()) |o| return o;
+        unit_a = ref_a.referencer;
+        unit_b = ref_b.referencer;
     }
     return orderUnits(zcu, a, b);
 }

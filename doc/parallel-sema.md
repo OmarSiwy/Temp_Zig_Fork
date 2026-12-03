@@ -30,7 +30,7 @@ a file can change it.
 | 3 | The "referenced by" notes that go through a shared comptime call. | Can differ. |
 | 4 | Branch quota of generic instances: a program that fails with "evaluation exceeded N backwards branches" on one thread because of declaration order compiles with N threads. | A quota failure in a generic instance is retried after all callers, with quotas raised along instance-to-instance calls (P4). |
 | 5 | Names of anonymous types and generic instances get a 16-digit content hash instead of a counter: `f__struct_2` becomes `f__struct_0274335d958f92ac`, `id__func_0` becomes `id__func_<hash>`. | Done (P7), also for the names the self-hosted linkers make up: `__anon_<hash>` and `__lazy_<kind>_<hash>`. LLVM duplicate numbering still uses arrival order. |
-| 6 | Order of tests, global assembly, exports, and codegen, type and export errors: sorted by source position when N > 1. Errors and `@compileLog` lines that instances of one function report from the same position are in the order in which the instances are first referenced in the source. | Done (P4). |
+| 6 | Order of tests, global assembly, exports, and codegen, type and export errors: sorted by source position when N > 1. Errors and `@compileLog` lines that instances of one function report from the same position are in the order in which the instances are first referenced in the source. One thread prints the same lines in the order in which its work queue yields the instances, which can be another one. | Done (P4). |
 
 The same rules apply to `--debug-sema-order=shuffle:SEED` with one thread, which is how they are
 tested: `test/sema_order/run.sh <zig> [reference-zig]` checks each example under 16 shuffled
