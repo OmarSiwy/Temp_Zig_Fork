@@ -681,10 +681,32 @@ fn waitFor(pt: Zcu.PerThread, unit: AnalUnit) error{AnalysisFail}!void {
     defer s.claim_mutex.unlock(io);
     s.sleepers += 1;
     me.sleeping_on = unit;
+    const work_was_ready = s.config.stats and ownerIfRunning(s, unit) != null and anyReady(zcu);
     while (ownerIfRunning(s, unit) != null) me.wake.waitUncancelable(io, &s.claim_mutex);
     me.sleeping_on = null;
     s.sleepers -= 1;
-    me.stats.claim_wait_ns += nsSince(io, start);
+    const waited_ns = nsSince(io, start);
+    me.stats.claim_wait_ns += waited_ns;
+    if (work_was_ready) {
+        me.stats.claim_waits_ready += 1;
+        me.stats.claim_wait_ready_ns += waited_ns;
+    }
+}
+
+/// Whether `pickReady` would find a unit, without picking one: `pickReady` advances the shuffle
+/// order, so calling it to measure would change what is measured. Only for `--debug-sema-stats`.
+/// Caller holds `claim_mutex`.
+fn anyReady(zcu: *Zcu) bool {
+    const s = &zcu.sema;
+    assert(s.active);
+    for (zcu.outdated_ready.funcs.keys()) |func| {
+        const unit: AnalUnit = .wrap(.{ .func = func });
+        if (!s.claims.contains(unit)) return true;
+    }
+    for (zcu.outdated_ready.other.keys()) |unit| {
+        if (!s.claims.contains(unit)) return true;
+    }
+    return false;
 }
 
 /// Marks `unit` finished. Must be the last thing done for the unit.

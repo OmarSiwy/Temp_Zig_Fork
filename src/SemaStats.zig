@@ -23,6 +23,11 @@ claims: u64 = 0,
 /// Claims that had to wait for another thread.
 claim_waits: u64 = 0,
 claim_wait_ns: u64 = 0,
+/// The waits among `claim_waits` that began while some unit was ready and unclaimed, and their
+/// whole duration (issue #11, change 3: a spare worker could have run that unit). Whether one
+/// stayed ready during the wait is not known, so the time is an upper bound.
+claim_waits_ready: u64 = 0,
+claim_wait_ready_ns: u64 = 0,
 /// Units retried in the serial tail.
 deferrals: u64 = 0,
 /// Waits for a type or file another thread is still building.
