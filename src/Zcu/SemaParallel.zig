@@ -266,7 +266,13 @@ pub const Claim = struct {
 };
 
 pub const State = struct {
-    config: Config = .{},
+    // Layout: the fields with an alignment each start a cache line, so the three locks do not share
+    // one with each other, with the linker's cache, or with whatever `Zcu` holds before this struct.
+    // The compiler orders the other fields itself (by alignment, with the LLVM and x86_64
+    // backends), so the grouping below is for the reader. The fields that are only read while
+    // workers run can still share a line with the counters the graph lock guards.
+
+    config: Config align(std.atomic.cache_line) = .{},
     /// One per thread id. Allocated in `init`.
     threads: []Thread = &.{},
     /// True only while worker threads run. Every lock below is skipped while false.
@@ -275,20 +281,13 @@ pub const State = struct {
     order_independent: bool = false,
     /// True while the serial tail re-runs deferred units.
     in_serial_tail: bool = false,
-    /// Namespace re-scans on later incremental updates happen once (#10): a thread that finds a
-    /// namespace being scanned waits here. Scans never wait for units (rule W1).
-    scan_mutex: Io.Mutex = .init,
-    scan_cond: Io.Condition = .init,
     reproducible_resolved: bool = false,
-    /// Like `Thread.identities`, for linker code (#8). See `Identity.ofValueInLinker`.
-    linker_identities: Zcu.Identity.Cache = .empty,
     /// Lock-free "finished" bits, valid while workers run (#11).
     done_bits: DoneBits = .{},
-    rng: std.Random.DefaultPrng = .init(0),
 
-    /// Guards `claims`, `deferred`, `in_flight`, `done`, and `Zcu.outdated`,
+    /// Guards `claims`, `deferred`, `in_flight`, `done`, `rng`, and `Zcu.outdated`,
     /// `Zcu.potentially_outdated` and `Zcu.outdated_ready` while `active`.
-    claim_mutex: Io.Mutex = .init,
+    claim_mutex: Io.Mutex align(std.atomic.cache_line) = .init,
     /// Workers with nothing to do sleep here. Signaled once per unit that becomes ready, and
     /// broadcast when the run is over.
     ready_cond: Io.Condition = .init,
@@ -303,17 +302,31 @@ pub const State = struct {
     /// Top-level units being analyzed right now.
     in_flight: u32 = 0,
     done: bool = false,
+    /// For `Order.shuffle`. Used by `pickReady`.
+    rng: std.Random.DefaultPrng = .init(0),
 
     /// Guards every `Thread.waiting_on`. Taken before `claim_mutex`.
-    wait_mutex: Io.Mutex = .init,
+    wait_mutex: Io.Mutex align(std.atomic.cache_line) = .init,
+    /// Namespace re-scans on later incremental updates happen once (#10): a thread that finds a
+    /// namespace being scanned waits here. Scans never wait for units (rule W1).
+    scan_mutex: Io.Mutex = .init,
+    scan_cond: Io.Condition = .init,
 
     /// Guards the tables analysis writes on any thread: failed and transitive-failed units,
     /// compile logs, exports, dependencies, references, global assembly, test functions, the embed
     /// table and time-report counters. A leaf lock.
-    side_mutex: Io.Mutex = .init,
+    side_mutex: Io.Mutex align(std.atomic.cache_line) = .init,
 
-    /// `Zcu.reset` calls this before every update of a build that is not incremental, so the threads
-    /// of the previous update are dropped here.
+    /// Like `Thread.identities`, for linker code (#8). See `Identity.ofValueInLinker`. Written by
+    /// the linker's thread while analysis runs.
+    linker_identities: Zcu.Identity.Cache align(std.atomic.cache_line) = .empty,
+
+    comptime {
+        assert(@alignOf(State) >= std.atomic.cache_line);
+    }
+
+    /// `Zcu.reset` calls this before every update of a build that is not incremental, so the
+    /// threads of the previous update are dropped here.
     pub fn init(s: *State, gpa: Allocator, config: Config, thread_ids: usize) Allocator.Error!void {
         for (s.threads) |*t| t.deinit(gpa);
         gpa.free(s.threads);
