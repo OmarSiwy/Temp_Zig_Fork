@@ -341,7 +341,7 @@ pub const State = struct {
         s.order_independent = config.threads > 1 or config.order != .default;
     }
 
-    /// Whether output tables are sorted at flush (#12). Set by `init`.
+    /// Whether output tables are sorted at flush (#12). Set by `Zcu.reset`.
     pub fn reproducible(s: *const State) bool {
         return s.reproducible_resolved;
     }
@@ -623,7 +623,7 @@ pub fn beginUnit(pt: Zcu.PerThread, unit: AnalUnit) (Allocator.Error || error{An
 
     try releaseHeld(pt);
     lockClaims(zcu);
-    while (true) {
+    while (true) { // ends: the unit has no owner, or is settled, or `waitFor` defers this thread
         const entry = s.claims.get(unit) orelse break;
         switch (entry.state) {
             .held, .picked => if (entry.owner == pt.tid) break,
@@ -1014,8 +1014,8 @@ pub fn beginScan(zcu: *Zcu, generation: *u32) ScanStart {
     }
 }
 
-/// Ends a scan started by `beginScan`. `ok == false` restores `old` so that the next caller
-/// retries the scan and reports the same error.
+/// Ends a scan started by `beginScan`. `new` is the current generation, or after a failed scan the
+/// one `beginScan` returned, so that the next caller retries the scan and reports the same error.
 pub fn endScan(zcu: *Zcu, generation: *u32, new: u32) void {
     const s = &zcu.sema;
     const io = zcu.comp.io;
@@ -1197,7 +1197,8 @@ pub fn navKey(zcu: *Zcu, nav_index: InternPool.Nav.Index, kind: AnalUnit.Kind) S
 /// Puts outputs that analysis filled in thread order into source order (#5, part 2):
 /// the test list and global assembly. Called once, after the serial tail.
 pub fn sortOutputs(zcu: *Zcu) Allocator.Error!void {
-    assert(zcu.sema.order_independent and !zcu.sema.active);
+    assert(zcu.sema.order_independent);
+    assert(!zcu.sema.active);
     const TestOrder = struct {
         zcu: *Zcu,
         keys: []const InternPool.Nav.Index,
