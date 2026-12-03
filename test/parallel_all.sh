@@ -43,7 +43,8 @@ run llvm_parts "$root/test/llvm_parts/run.sh" "$zig"
 # LTO modes and -fllvm-split (issue #9).
 run lto "$root/test/lto/run.sh" "$zig" $ref
 
-# The new ELF linker: the TLS fix, and reproducible output (issue #12).
+# The new ELF linker: the TLS fix, and reproducible output (issue #12). Its checks of dynamic
+# linking (E6) print `skip` until `reproducible_enabled.elf2_dynamic` is switched on.
 run elf_repro "$root/test/elf_repro/run.sh" "$zig"
 
 # Mach-O through the LLVM backend and the old Mach-O linker, cross-compiled: same bytes on every

@@ -247,33 +247,72 @@ Steps:
    make duplicate-global numbering identity-ordered (`lib/std/zig/llvm/Builder.zig:10468`).
 5. **Mach-O** (`src/link/MachO2.zig`): inventory first, as the issue says.
 
-#### E6, dynamic linking in the new ELF linker: the inventory, and why no code was written
+#### E6, dynamic linking in the new ELF linker: written, never compiled or run, switched off
 
-Step E6 of the plan was to sort `.dynsym`, the PLT and `.rela.dyn` the way `sortSymtab` sorts
-`.symtab`: as a last edit of finished bytes. The tables were listed first, from `src/link/Elf2.zig`.
-Lines are from the tree at the E0 commit. "Not read" means the code was seen in a search, not read.
+Switch: `reproducible_enabled.elf2_dynamic` in `src/Zcu/SemaParallel.zig`, off. While it is off,
+`reproducibleSupported` rejects everything from this linker that has a `.dynamic` section, a
+static PIE included, and none of the code below runs (`Elf2.reproducibleDynamic`).
+
+The plan treated E6 as three sorts of finished bytes, the way `sortSymtab` sorts `.symtab`. The
+inventory of `src/link/Elf2.zig` says otherwise.
 
 | Table | What stores an index or offset into it | Depends on history, not only on order |
 |---|---|---|
-| `.dynsym` | `Symbol.Global.dynsym_index` of the owner, of its alias, and of the unversioned alias of a versioned global (`updateGlobalDynamic`, `deleteOwnedDynsym`); the keys of `versioned_dynsym_owners`; `info.sym` of every `.rela.dyn` and `.rela.plt` entry (`relaUpdateSym`, driven by `changed_symtab_index`); `.gnu.version`, a parallel array; the buckets and chains of `.hash` | No: a deleted entry is replaced by the last one, so the count is exact |
-| `.dynstr` | `st_name` of every dynamic symbol; the keys of `elf.needed` (`DT_NEEDED`), `elf.dynamic.soname` and `elf.dynamic.rpath` (`flushDynamic`). `elf.verdef` and `elf.verneed`: not read | Probably: `deleteOwnedDynsym`, as far as it was read, removes no name |
-| `.hash` | nothing outside it | Yes: `ensureDynsymHashCapacity` doubles `nbucket` when half the symbol count exceeds it and never lowers it, so `nbucket`, and the size, follow the highest count ever reached |
-| `.gnu.version_d`, `.gnu.version_r` | not read | not read |
-| `.plt`, `.plt.sec`, `.got.plt`, `.rela.plt` | one number, `PltEntry`: the index in `elf.plt`, in `.rela.plt` (`fromRela`), and the slot of the other three (`PltEntry.targetAddr`; the loops that write the entries, around line 14750, not read) | Yes: a PLT entry that is no longer needed stays as a free `.rela.plt` entry and is reused (`ensurePltEntry`), so the count is the highest ever reached |
-| `.rela.dyn` | `Reloc.rela_index`, the values of `elf.got`, `copied_globals[...].rela_index` | Yes: a deleted entry stays inside `sh_size` as `R_*_NONE`, with the free list's next index in `r_offset` and its length in `r_addend` (`relaDeleteOne`) |
+| `.dynsym`, `.gnu.version` | `Symbol.Global.dynsym_index` of the owner, of its alias, and of the unversioned alias of a versioned global; the keys of `versioned_dynsym_owners`; `info.sym` of every `.rela.dyn` and `.rela.plt` entry; the buckets and chains of `.hash` | No: a deleted entry is replaced by the last one (`deleteOwnedDynsym`), so the count is exact |
+| `.dynstr` | `st_name`; the keys of `elf.needed`; `elf.dynamic.soname` and `.rpath`; `vda_name`, `vn_file`, `vna_name`; `DsoGlobals.Symbol.soname` of every symbol of every shared object; the merge section's own `entry_map` | Yes: `Section.Merge` cannot remove a string, so the name of a symbol that left `.dynsym` stays |
+| `.hash` | nothing outside it | Yes: `ensureDynsymHashCapacity` only raises `nbucket`, to the symbol count of that moment |
+| `.gnu.version_d`, `.gnu.version_r` | the version numbers in `.gnu.version`, `vd_ndx`, `vna_other`, and the `next` offsets | Yes: `verdefId` and `verneedId` only append, and number versions from `next_version_id` in arrival order |
+| `.plt`, `.plt.sec`, `.got.plt`, `.rela.plt` | one number, `PltEntry`: the index in `elf.plt` and in `.rela.plt`, and the slot of the other three; the stub of each entry; the value of a symbol with a canonical PLT entry | Yes: a PLT entry that is no longer needed stays as a free `.rela.plt` entry until reused (`ensurePltEntry`) |
+| `.rela.dyn` | `Reloc.rela_index`, the values of `elf.got`, `copied_globals[...].rela_index` | Yes: a deleted entry stays inside `sh_size` as `R_*_NONE`, with the free list in `r_offset` and `r_addend` (`relaDeleteOne`) |
+| `.bss` space of copy relocations | the value of the copied symbol, `r_offset` of its relocation | Yes: `allocNobitsSpace` only grows |
 
-Leaf nodes: `trimLeafNodes` trims declarations, FDEs, merge sections, `.symtab`, `.got` and the
-section header table. The nodes of the tables above keep the size they grew to, which should move
-everything behind them in their segment; that follows from how nodes are laid out and was not
-tested.
+Seven rows record what was added and removed on the way, which happens whenever a symbol is first
+found in a shared object and later defined by the ZCU. Sorting cannot make such files equal, and
+compacting each table means rewriting every holder in the middle column; a missed one gives a
+wrong binary without an error.
 
-What this means. The plan treats E6 as three permutations. Four of the rows above are not
-permutations: their sizes or contents record what was added and removed on the way, which happens
-whenever a symbol is first seen in a shared object and later defined locally. Sorting finished
-bytes cannot make those files equal. They need compaction, with every index in the first column
-rewritten in memory, inside `canonicalize`, before addresses are assigned. That is larger than the
-plan's estimate and touches code that was not read, so nothing was written, and
-`reproducibleSupported` rejects everything dynamic from this linker, a static PIE included.
+What was written instead, one commit per step:
+
+1. The switch. `Elf2.prelink` records what `.dynstr` and `.bss` hold once the last link input is
+   loaded (`prelink_mark`). Until then one thread loads the inputs in a fixed order.
+2. `Elf2.rebuildDynamic`, called by `flushInner` before `prepareDynamic`. `resetDynamicTables`
+   puts every table back to how `initHeaders` left it (`.dynstr` and `.bss`: back to the mark, since
+   inputs hold offsets into them). Then the functions of every link fill them once more:
+   `updateGlobalDynamic` for each global in the order of names, `updateDynamicReloc` and `apply`
+   for each relocation, `updateGotEntry` for each GOT entry. They keep every holder right, and
+   without removals none leaves a free entry.
+3. `trimLeafNodes` cuts the nodes of these tables to their entries (`dynamicTableSize`).
+   `flushInner` fails the link if `.rela.dyn` grows after that.
+4. `Elf2.sortDynamic`, after the last `idle`: sorts `.rela.dyn` (`R_*_RELATIVE` first, then by
+   address), zeroes the word of each dynamic relocation, and writes each `.got.plt` entry again.
+   The last two are bytes that depended on timing: a word that a static relocation wrote before
+   its symbol became dynamic, and the address `.plt` had when the entry was made.
+
+To switch it on: set `elf2_dynamic` to true, build, and run `test/elf_repro/run.sh <zig>`. Checks
+5 to 7 print `skip` before and `ok` after. Each builds one output with eight threads, and with one
+thread in reverse and in four shuffled orders, and wants one sha256; the executables with libc
+also run, with and without `LD_BIND_NOW`. A build with one thread in the default order is not
+part of the comparison: its made-up names carry counters, not hashes.
+
+What to expect if it fails:
+
+- A panic or a failed assertion inside `updateGlobalDynamic` or below: `resetDynamicTables` left a
+  piece of state that these functions read. Compare with what `initHeaders` and `create` set.
+- "a dynamic relocation was added after the layout was fixed": something still changes the class
+  of a symbol after `rebuildDynamic`.
+- Different bytes: `cmp -l` two outputs and look up the offset with `readelf -SW`. A difference in
+  `.text` or `.data` at a relocated word, or in `.got.plt`, is the kind `sortDynamic` handles.
+
+Found on the way, in upstream code, and left alone outside the reproducible path: `sh_size` of
+`.hash` does not count the buckets that `ensureDynsymHashCapacity` adds; a `.got.plt` entry is
+not written again when `.plt` moves, which only `-z now` hides; and, from reading only, the room
+that `ensureUnusedRelocCapacity` reserves in `.rela.dyn` for GOT entries can be used up by other
+relocations before `updateGotEntry` needs it, which the growth factor of the node hides.
+
+Not covered: the alignment of `.bss` stays raised by a copy relocation that was dropped again; an
+undefined symbol keeps the type of whoever referred to it first; names from link inputs whose
+symbol left `.dynsym` stay in `.dynstr` (the same on every run, slightly larger); machines other
+than x86_64 (`ensurePltEntry` stops them).
 
 ### P10 (issue #11): contention
 
