@@ -1383,13 +1383,18 @@ pub fn ensureComptimeUnitUpToDate(pt: Zcu.PerThread, cu_id: InternPool.ComptimeU
     );
     defer unit_tracking.end(zcu);
 
-    pt.analyzeComptimeUnit(cu_id) catch |err| return switch (err) {
-        error.AlreadyReported => error.AnalysisFail,
-        // TODO: it's unclear how to gracefully handle OOM here. To report the error cleanly, we
-        // need to add a message to `failed_analysis` and a corresponding entry to
-        // `retryable_failures`; but either of these things is quite likely to OOM at this point.
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Canceled,
+    pt.analyzeComptimeUnit(cu_id) catch |err| switch (err) {
+        error.AlreadyReported => return error.AnalysisFail,
+        error.OutOfMemory => {
+            // TODO: it's unclear how to gracefully handle this.
+            // To report the error cleanly, we need to add a message to `failed_analysis` and a
+            // corresponding entry to `retryable_failures`; but either of these things is quite
+            // likely to OOM at this point.
+            // If that happens, what do we do? Perhaps we could have a special field on `Zcu`
+            // for reporting OOM errors without allocating.
+            return error.OutOfMemory;
+        },
+        error.Canceled => |e| return e,
         error.ComptimeReturn => unreachable,
         error.ComptimeBreak => unreachable,
     };
