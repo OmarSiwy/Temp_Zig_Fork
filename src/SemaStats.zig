@@ -1,7 +1,7 @@
 //! Per-thread counters for semantic analysis (see issues #2 and #11).
 //!
-//! One instance lives in each `Zcu.SemaThread`, so threads never write the same cache line.
-//! Printed by `--debug-sema-stats`. All fields are plain integers: only the owning thread
+//! One instance lives in each `Zcu.SemaParallel.Thread`, so threads never write the same cache
+//! line. Printed by `--debug-sema-stats`. All fields are plain integers: only the owning thread
 //! writes them, and they are summed after the analysis threads have stopped.
 
 const std = @import("std");
@@ -14,10 +14,6 @@ const kind_count = @typeInfo(InternPool.AnalUnit.Kind).@"enum".field_names.len;
 
 /// Units analyzed, per `AnalUnit.Kind`.
 units: [kind_count]u64 align(std.atomic.cache_line) = @splat(0),
-/// Wall time spent analyzing, per kind, including nested units.
-unit_ns: [kind_count]u64 = @splat(0),
-generic_instances: u64 = 0,
-anon_types: u64 = 0,
 /// `beginUnit` calls in the parallel path.
 claims: u64 = 0,
 /// Claims that had to wait for another thread.
@@ -30,12 +26,8 @@ claim_waits_ready: u64 = 0,
 claim_wait_ready_ns: u64 = 0,
 /// Units retried in the serial tail.
 deferrals: u64 = 0,
-/// Waits for a type or file another thread is still building.
-wip_waits: u64 = 0,
 /// Time spent waiting for a ready unit, including for the lock on the ready queue.
 idle_ns: u64 = 0,
-/// Codegen tasks that ran on the analysis thread because the pool was full.
-inline_codegen: u64 = 0,
 /// `beginUnit` calls answered by the lock-free done bit (issue #11, change 1).
 done_fast: u64 = 0,
 /// Time spent waiting to acquire each shared lock (issue #11). Only counted with
@@ -63,11 +55,9 @@ pub fn add(total: *SemaStats, other: *const SemaStats) void {
 }
 
 pub fn print(stats: *const SemaStats, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    try w.writeAll("kind              units         ms\n");
+    try w.writeAll("kind              units\n");
     inline for (@typeInfo(InternPool.AnalUnit.Kind).@"enum".field_names, 0..) |name, i| {
-        try w.print("{s: <16} {d: >7} {d: >10.1}\n", .{
-            name, stats.units[i], @as(f64, @floatFromInt(stats.unit_ns[i])) / std.time.ns_per_ms,
-        });
+        try w.print("{s: <16} {d: >7}\n", .{ name, stats.units[i] });
     }
     const info = @typeInfo(SemaStats).@"struct";
     inline for (info.field_names, info.field_types) |name, T| {
