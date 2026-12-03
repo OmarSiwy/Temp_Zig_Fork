@@ -9198,7 +9198,13 @@ pub const WipContainerType = struct {
         }
         ip.remove(tid, wip.index);
         wip_depth -= 1;
-        ip.wakeTypeWaiters();
+        // Not `wakeTypeWaiters`: `remove` stores the tag with `.unordered`, so the unlocked look at
+        // `waiters` there could miss a thread which has not seen the tag yet and goes to sleep.
+        // That thread reads the tag under this mutex, so the broadcast cannot come before it.
+        const io = ip.wip_wait.io orelse return;
+        ip.wip_wait.mutex.lockUncancelable(io);
+        defer ip.wip_wait.mutex.unlock(io);
+        ip.wip_wait.cond.broadcast(io);
     }
 
     pub const Result = union(enum) {
