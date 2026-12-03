@@ -70,6 +70,11 @@ for threads in 1 8; do
     same_bytes "Debug, stripped, 8 parts, threads=$threads: same bytes on every run" \
         -ODebug -fstrip -fllvm-parts=8 --sema-threads=$threads
 done
+# The same with debug information: a compile unit's lists of globals and enumerations are sorted.
+for threads in 1 8; do
+    same_bytes "Debug, with debug info, 8 parts, threads=$threads: same bytes on every run" \
+        -ODebug -fno-strip -fllvm-parts=8 --sema-threads=$threads
+done
 
 build -OReleaseFast -fstrip -fllvm-parts=8 -femit-llvm-ir="$tmp/inline.ll" "$dir/inline_main.zig"
 # The function keeps its own name, or takes that of its alias.

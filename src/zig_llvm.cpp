@@ -21,12 +21,14 @@
 #endif
 
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/ModuleSummaryAnalysis.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/InlineAsm.h>
@@ -74,6 +76,7 @@
 #endif
 
 #include <new>
+#include <tuple>
 
 #include <stdlib.h>
 
@@ -609,6 +612,51 @@ struct LinkDiagnosticHandler : public ZigDiagnosticHandler {
 };
 } // end anonymous namespace
 
+static std::pair<StringRef, StringRef> debugGlobalKey(const Metadata *md) {
+    const auto *expr = dyn_cast_or_null<DIGlobalVariableExpression>(md);
+    if (expr == nullptr || expr->getVariable() == nullptr) return {};
+    return {expr->getVariable()->getLinkageName(), expr->getVariable()->getName()};
+}
+
+static std::tuple<StringRef, StringRef, unsigned, uint64_t> debugEnumKey(const Metadata *md) {
+    const auto *type = dyn_cast_or_null<DICompositeType>(md);
+    if (type == nullptr) return {};
+    return {type->getName(), type->getFilename(), type->getLine(), type->getSizeInBits()};
+}
+
+// A compile unit lists its global variables and its enumeration types, and the debug information is
+// written in the order of those lists. Zig appends to them as the threads get to each declaration
+// (`Object.debug_globals`, `Object.debug_enums`). Sorts both by content (issue #12).
+//
+// A linkage name is unique in the program (`name$identity`). Two enumerations with equal name,
+// file, line and size keep the order they came in.
+//
+// With several parts, an update of a container type can reach a part after the type was lowered. It
+// is then lowered again, and an enumeration is listed a second time. LLVM makes equal descriptions
+// one node when it parses, so the second entry is the same pointer, and is dropped here.
+static void sortDebugLists(Module &m) {
+    for (DICompileUnit *unit : m.debug_compile_units()) {
+        if (const MDTuple *globals = unit->getGlobalVariables().get()) {
+            SmallVector<Metadata *, 0> sorted(globals->op_begin(), globals->op_end());
+            llvm::stable_sort(sorted, [](const Metadata *a, const Metadata *b) {
+                return debugGlobalKey(a) < debugGlobalKey(b);
+            });
+            unit->replaceGlobalVariables(MDTuple::get(m.getContext(), sorted));
+        }
+        if (const MDTuple *enums = unit->getEnumTypes().get()) {
+            SmallPtrSet<const Metadata *, 32> listed;
+            SmallVector<Metadata *, 0> sorted;
+            for (const MDOperand &operand : enums->operands()) {
+                if (listed.insert(operand.get()).second) sorted.push_back(operand.get());
+            }
+            llvm::stable_sort(sorted, [](const Metadata *a, const Metadata *b) {
+                return debugEnumKey(a) < debugEnumKey(b);
+            });
+            unit->replaceEnumTypes(MDTuple::get(m.getContext(), sorted));
+        }
+    }
+}
+
 // Puts functions, aliases and global variables into an order that depends only on the content of the module.
 // The parts were filled by several threads, so their order, and that of the joined module, differs
 // between runs, while the optimizer visits functions and globals in module order.
@@ -688,6 +736,8 @@ static void sortModule(Module &m) {
         m.removeGlobalVariable(gv);
         m.insertGlobalVariable(gv);
     }
+
+    sortDebugLists(m);
 }
 
 // Joins the modules of `-fllvm-parts` into one (issue #9), which is then what a single module would
