@@ -4,6 +4,31 @@
 which runs exactly the upstream code path. The plan and the reasons behind each
 choice are in the fork's issues #1 to #12.
 
+## Getting the compiler
+
+With [Nix](https://nixos.org) and flakes enabled, on Linux:
+
+```sh
+nix run github:OmarSiwy/Temp_Zig_Fork -- build-exe --sema-threads=8 main.zig   # run it once
+nix shell github:OmarSiwy/Temp_Zig_Fork                                        # `zig` in this shell
+nix profile install github:OmarSiwy/Temp_Zig_Fork                              # install it
+```
+
+In another flake:
+
+```nix
+inputs.zig-parallel.url = "github:OmarSiwy/Temp_Zig_Fork";
+# then, for example in a dev shell:
+packages = [ inputs.zig-parallel.packages.${system}.default ];
+```
+
+Do not let the input follow your own nixpkgs: the released compiler is linked against the libraries of
+the one pinned here.
+
+If the source has a release, this downloads the compiler from GitHub. Otherwise Nix says so and builds
+it, which takes 30 minutes or more and about 8 GB of memory. To make a release for the current commit,
+run `ci/release.sh` on a machine of that system, then commit and push `prebuilt.json`.
+
 ## When it runs in parallel
 
 N threads are used only when all of these hold. Otherwise the compiler prints

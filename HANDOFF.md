@@ -55,7 +55,7 @@ of that:
 - A **Debug** compiler is useless for timing parallel analysis. Its `SafeAllocator` captures a
   stack trace on every allocation behind one lock (`src/main.zig:160`), which serializes all
   threads. Always measure with a **ReleaseFast compiler built with LLVM**
-  (`nix build .#zig-llvm`, or cmake with `-DCMAKE_BUILD_TYPE=Release`).
+  (`nix build .#from-source`, or cmake with `-DCMAKE_BUILD_TYPE=Release`).
 - A ReleaseFast compiler built *without* LLVM (x86 backend) barely optimizes: compiler
   self-analysis took 240 s (upstream) and 235 s (fork, 1 thread) here.
 
@@ -67,10 +67,10 @@ build mode), and the fork's one-thread output equals upstream's on every example
 ```sh
 git clone -b parallel-sema https://github.com/OmarSiwy/Temp_Zig_Fork && cd Temp_Zig_Fork
 
-# Without LLVM, from the C bootstrap (what the flake's default package does):
-nix build .#default            # result/bin/zig
+# Without LLVM, from the C bootstrap (the flake's `bootstrap` package):
+nix build .#bootstrap          # result/bin/zig
 # With LLVM 23 (needed for P8 and for meaningful timings):
-nix build .#zig-llvm
+nix build .#from-source
 # Or with an existing Zig 0.18-dev that can build this tree:
 zig build -p stage3 -Dno-lib -Denable-llvm=false            # Debug, fast to build
 zig build -p stage3-rf -Doptimize=ReleaseFast -Denable-llvm  # for timings
@@ -200,7 +200,7 @@ What is written:
 
 Steps:
 
-1. **Compile the C++** against LLVM 23: `nix build .#zig-llvm`. If `splitCodeGen` or
+1. **Compile the C++** against LLVM 23: `nix build .#from-source`. If `splitCodeGen` or
    `createTargetMachine` changed signature, first fix `ci/llvm_split_check.cpp`, which uses
    the same calls standalone:
    ```sh
