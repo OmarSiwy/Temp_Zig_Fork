@@ -287,6 +287,8 @@ pub fn update(
 
     try zcu.flushRetryableFailures();
 
+    if (zcu.sema.order_independent) try pt.seedErrorNames();
+
     zcu.sema_prog_node = main_progress_node.start("Semantic Analysis", 0);
     if (comp.bin_file != null) {
         zcu.codegen_prog_node = main_progress_node.start("Code Generation", 0);
@@ -344,7 +346,59 @@ pub fn update(
         if (!try Zcu.SemaParallel.requeueDeferred(zcu)) break;
     }
     zcu.sema.in_serial_tail = false;
+    if (zcu.sema.order_independent) try Zcu.SemaParallel.sortOutputs(zcu);
     if (zcu.sema.config.stats) Zcu.SemaParallel.printStats(zcu);
+}
+
+/// Interns every error name that appears in the ZIR of an alive file, in a fixed order (files by
+/// path, then instruction order), before analysis starts (issue #5, part 1). Error integers and the
+/// string indices that order error sets then do not depend on which thread reaches a name first.
+/// Names that exist only at comptime (`@field(anyerror, ...)`, `anyerror.Foo`) are not covered;
+/// they are allowed difference 1 in `doc/parallel-sema.md`.
+fn seedErrorNames(pt: Zcu.PerThread) Allocator.Error!void {
+    assert(pt.tid == .main);
+    const zcu = pt.zcu;
+    const gpa = zcu.gpa;
+
+    const files = try gpa.dupe(Zcu.File.Index, zcu.alive_files.keys());
+    defer gpa.free(files);
+    std.mem.sort(Zcu.File.Index, files, zcu, struct {
+        fn lessThan(z: *Zcu, a: Zcu.File.Index, b: Zcu.File.Index) bool {
+            const pa = z.fileByIndex(a).path;
+            const pb = z.fileByIndex(b).path;
+            return (std.math.order(@backingInt(pa.root), @backingInt(pb.root)).differ() orelse
+                std.mem.order(u8, pa.sub_path, pb.sub_path)) == .lt;
+        }
+    }.lessThan);
+
+    for (files) |file_index| {
+        const zir = zcu.fileByIndex(file_index).zir orelse continue;
+        const tags = zir.instructions.items(.tag);
+        const datas = zir.instructions.items(.data);
+        for (tags, datas, 0..) |tag, data, i| switch (tag) {
+            .error_value, .ret_err_value => try pt.seedErrorName(zir.nullTerminatedString(data.str_tok.start)),
+            .error_set_decl => {
+                const extra = zir.extraData(Zir.Inst.ErrorSetDecl, data.pl_node.payload_index);
+                const names: []const Zir.NullTerminatedString = @ptrCast(zir.extra[extra.end..][0..extra.data.fields_len]);
+                for (names) |name| try pt.seedErrorName(zir.nullTerminatedString(name));
+            },
+            .switch_block, .switch_block_ref, .switch_block_err_union => {
+                const sb = zir.getSwitchBlock(@fromBackingInt(@intCast(i)));
+                for (sb.item_infos) |info| switch (info.unwrap()) {
+                    .error_value => |name| try pt.seedErrorName(zir.nullTerminatedString(name)),
+                    .enum_literal, .body_len, .under => {},
+                };
+            },
+            else => {},
+        };
+    }
+}
+
+fn seedErrorName(pt: Zcu.PerThread, bytes: [:0]const u8) Allocator.Error!void {
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const name = try ip.getOrPutString(zcu.gpa, zcu.comp.io, pt.tid, bytes, .no_embedded_nulls);
+    _ = try ip.getErrorValue(zcu.gpa, zcu.comp.io, pt.tid, name);
 }
 
 /// Analyzes one unit picked by the main loop or by a worker.
@@ -3775,6 +3829,20 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     defer alive_exports.deinit(gpa);
 
     const unit_references = try zcu.resolveReferences();
+
+    // With `order_independent` (issue #5), exporters were added in thread order. Visit them in
+    // source order so that collision errors and the linker's export order are reproducible.
+    if (zcu.sema.order_independent) {
+        const ExporterOrder = struct {
+            zcu: *Zcu,
+            keys: []const AnalUnit,
+            pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+                return Zcu.SemaParallel.orderUnits(ctx.zcu, ctx.keys[a], ctx.keys[b]) == .lt;
+            }
+        };
+        zcu.single_exports.sort(ExporterOrder{ .zcu = zcu, .keys = zcu.single_exports.keys() });
+        zcu.multi_exports.sort(ExporterOrder{ .zcu = zcu, .keys = zcu.multi_exports.keys() });
+    }
 
     try alive_exports.ensureUnusedCapacity(gpa, zcu.single_exports.count());
     for (zcu.single_exports.keys(), zcu.single_exports.values()) |exporter, export_idx| {

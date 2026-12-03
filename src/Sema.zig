@@ -7025,7 +7025,14 @@ fn analyzeCall(
                 .inferred_error_set = fn_zir_info.inferred_error_set,
                 .generic_owner = func_val.?.toIntern(),
                 .comptime_args = comptime_args,
-                .anon_name_counter = &zcu.anon_name_counter,
+                .name_suffix = if (zcu.sema.order_independent) .{ .hash = try instanceIdentity(
+                    pt,
+                    func_val.?.toIntern(),
+                    comptime_args,
+                    runtime_param_tys.items,
+                    bare_ret_ty.toIntern(),
+                    .{ noalias_bits, func_ty_info.is_noinline, fn_zir_info.inferred_error_set },
+                ) } else .{ .counter = &zcu.anon_name_counter },
             });
             if (zcu.comp.debugIncremental()) {
                 const nav = ip.indexToKey(func_instance).func.owner_nav;
@@ -7037,6 +7044,12 @@ fn analyzeCall(
             // These guarantees are necessary for incremental compilation and parallel semantic analysis.
             // See: #22410
             zcu.funcInfo(func_instance).maxBranchQuota(ip, io, sema.branch_quota);
+            if (zcu.sema.order_independent) switch (sema.owner.unwrap()) {
+                .func => |caller| if (zcu.funcInfo(caller).generic_owner != .none) {
+                    try Zcu.SemaParallel.noteQuotaEdge(pt, caller, func_instance);
+                },
+                else => {},
+            };
 
             break :func .{ Air.internedToRef(func_instance), runtime_args.items };
         };
@@ -19240,10 +19253,10 @@ fn structInitAnon(
     // similarities mean that other code should actually treat anon struct types and reified struct
     // types identically anyway, so sharing the representation makes everything simpler.
     const type_hash: u64 = hash: {
-        var hasher = std.hash.Wyhash.init(0);
-        hasher.update(std.mem.sliceAsBytes(types));
-        hasher.update(std.mem.sliceAsBytes(values_no_comptime));
-        hasher.update(std.mem.sliceAsBytes(names));
+        var hasher: TypeHasher = .init(pt);
+        try hasher.slice(types);
+        try hasher.slice(values_no_comptime);
+        try hasher.slice(names);
         break :hash hasher.final();
     };
     const tracked_inst = try block.trackZir(inst);
@@ -20394,9 +20407,9 @@ fn zirReifyStruct(
     var any_field_aligns = false;
 
     // TODO: use a longer hash!
-    var hasher = std.hash.Wyhash.init(0);
-    std.hash.autoHash(&hasher, layout);
-    std.hash.autoHash(&hasher, backing_int_ty_val);
+    var hasher: TypeHasher = .init(pt);
+    try hasher.auto(layout);
+    try hasher.auto(backing_int_ty_val);
 
     const backing_int_ty: ?Type = if (backing_int_ty_val.optionalValue(zcu)) |backing| ty: {
         switch (layout) {
@@ -20407,7 +20420,7 @@ fn zirReifyStruct(
     } else null;
 
     // The field *type* array has already been deduplicated for us thanks to the InternPool!
-    std.hash.autoHash(&hasher, field_types_arr);
+    try hasher.auto(field_types_arr);
     // However, for field names and attributes, we need to actually iterate the individual fields,
     // because the presence of pointers (the `[]const u8` for the name and the `*const anyopaque`
     // for the default value) means that distinct interned values could ultimately result in the
@@ -20463,7 +20476,7 @@ fn zirReifyStruct(
             any_field_aligns = true;
         }
 
-        std.hash.autoHash(&hasher, .{
+        try hasher.auto(.{
             field_name,
             field_attr_comptime,
             field_attr_align,
@@ -20672,9 +20685,9 @@ fn zirReifyUnion(
     var any_field_aligns = false;
 
     // TODO: use a longer hash!
-    var hasher = std.hash.Wyhash.init(0);
-    std.hash.autoHash(&hasher, layout);
-    std.hash.autoHash(&hasher, arg_ty_val);
+    var hasher: TypeHasher = .init(pt);
+    try hasher.auto(layout);
+    try hasher.auto(arg_ty_val);
 
     const explicit_tag_ty: ?Type, const explicit_bitpack_backing_type: ?Type = ty: {
         const arg_ty = arg_ty_val.optionalValue(zcu) orelse break :ty .{ null, null };
@@ -20686,14 +20699,14 @@ fn zirReifyUnion(
     };
 
     // `field_types_arr` and `field_attrs_arr` are already deduplicated by the InternPool!
-    std.hash.autoHash(&hasher, field_types_arr);
-    std.hash.autoHash(&hasher, field_attrs_arr);
+    try hasher.auto(field_types_arr);
+    try hasher.auto(field_attrs_arr);
     // However, for field names, we need to iterate the individual fields, because the pointers (the
     // names are slices) mean that distinct values could ultimately result in the same union type.
     for (0..fields_len) |field_idx| {
         const field_name_val = try field_names_arr.elemValue(pt, field_idx);
         const field_name = try sema.sliceToIpString(block, field_names_src, field_name_val, .{ .simple = .union_field_names });
-        std.hash.autoHash(&hasher, field_name);
+        try hasher.auto(field_name);
 
         const field_attrs = try sema.interpretStdLangType(
             block,
@@ -20869,18 +20882,18 @@ fn zirReifyEnum(
     // a hash representing the inputs for deduplication purposes.
 
     // TODO: use a longer hash!
-    var hasher = std.hash.Wyhash.init(0);
-    std.hash.autoHash(&hasher, tag_ty.toIntern());
-    std.hash.autoHash(&hasher, nonexhaustive);
-    std.hash.autoHash(&hasher, fields_len);
+    var hasher: TypeHasher = .init(pt);
+    try hasher.auto(tag_ty.toIntern());
+    try hasher.auto(nonexhaustive);
+    try hasher.auto(fields_len);
     // `field_values_arr` is already deduplicated by the InternPool!
-    std.hash.autoHash(&hasher, field_values_arr);
+    try hasher.auto(field_values_arr);
     // However, for field names, we need to iterate the individual fields, because the pointers (the
     // names are slices) mean that distinct values could ultimately result in the same enum type.
     for (0..fields_len) |field_idx| {
         const field_name_val = try field_names_arr.elemValue(pt, field_idx);
         const field_name = try sema.sliceToIpString(block, field_names_src, field_name_val, .{ .simple = .enum_field_names });
-        std.hash.autoHash(&hasher, field_name);
+        try hasher.auto(field_name);
     }
 
     switch (try ip.getReifiedEnumType(gpa, io, pt.tid, .{
@@ -26313,6 +26326,12 @@ fn safetyPanic(sema: *Sema, block: *Block, src: LazySrcLoc, panic_id: Zcu.Simple
 fn emitBackwardBranch(sema: *Sema, block: *Block, src: LazySrcLoc) !void {
     sema.branch_count += 1;
     if (sema.branch_count > sema.branch_quota) {
+        // With `order_independent` (issue #5), the quota of a generic instance depends on which
+        // callers were analyzed first. Retry it in the serial tail, after every caller has run.
+        if (Zcu.SemaParallel.shouldDeferQuotaFailure(sema.pt.zcu, sema.owner)) {
+            Zcu.SemaParallel.markDeferring(sema.pt);
+            return sema.failTransitive(.dependency_loop);
+        }
         const msg = msg: {
             const msg = try sema.errMsg(
                 src,
@@ -35599,6 +35618,51 @@ fn getExpectedBuiltinFnType(sema: *Sema, decl: Zcu.StdLangDecl) CompileError!Typ
     };
 }
 
+/// Computes `type_hash` for reified types. With `order_independent` (issue #8) it hashes content
+/// identities instead of raw intern-pool indices, so the hash, and the anonymous type name derived
+/// from it, is the same on every run. Otherwise it hashes exactly what upstream hashes.
+pub const TypeHasher = struct {
+    h: std.hash.Wyhash = .init(0),
+    pt: ?Zcu.PerThread,
+
+    pub fn init(pt: Zcu.PerThread) TypeHasher {
+        return .{ .pt = if (pt.zcu.sema.order_independent) pt else null };
+    }
+
+    pub fn auto(th: *TypeHasher, v: anytype) Allocator.Error!void {
+        if (th.pt) |pt| return Zcu.Identity.hashInto(pt, &th.h, v);
+        std.hash.autoHash(&th.h, v);
+    }
+
+    pub fn slice(th: *TypeHasher, v: anytype) Allocator.Error!void {
+        if (th.pt) |pt| return Zcu.Identity.hashInto(pt, &th.h, v);
+        th.h.update(std.mem.sliceAsBytes(v));
+    }
+
+    pub fn final(th: *TypeHasher) u64 {
+        return th.h.final();
+    }
+};
+
+/// Identity of a generic instance before it exists (issue #8): the arguments that make up its
+/// intern-pool key, hashed as content.
+fn instanceIdentity(
+    pt: Zcu.PerThread,
+    generic_owner: InternPool.Index,
+    comptime_args: []const InternPool.Index,
+    runtime_param_tys: []const InternPool.Index,
+    bare_return_type: InternPool.Index,
+    flags: struct { u32, bool, bool },
+) Allocator.Error!u64 {
+    var h: std.hash.Wyhash = .init(0x66756e63); // "func"
+    try Zcu.Identity.hashInto(pt, &h, generic_owner);
+    try Zcu.Identity.hashInto(pt, &h, comptime_args);
+    try Zcu.Identity.hashInto(pt, &h, runtime_param_tys);
+    try Zcu.Identity.hashInto(pt, &h, bare_return_type);
+    try Zcu.Identity.hashInto(pt, &h, flags);
+    return h.final();
+}
+
 pub fn setTypeName(
     sema: *Sema,
     block: *Block,
@@ -35623,6 +35687,27 @@ pub fn setTypeName(
             // TODO: that would be possible, by detecting line number changes and renaming
             // types appropriately. However, `@typeName` becomes a problem then. If we remove
             // that builtin from the language, we can consider this.
+            if (zcu.sema.order_independent) {
+                // The counter below depends on analysis order. Name the type by its content
+                // identity instead (issue #8): same name on every run, any thread count.
+                const id = try Zcu.Identity.ofValue(pt, wip.index);
+                wip.setName(ip, try ip.getOrPutStringFmt(
+                    gpa,
+                    io,
+                    pt.tid,
+                    "{f}__{s}_{x:0>16}",
+                    .{ block.type_name_ctx.fmt(ip), anon_prefix, id },
+                    .no_embedded_nulls,
+                ), try ip.getOrPutStringFmt(
+                    gpa,
+                    io,
+                    pt.tid,
+                    "{f}__{s}_{x:0>16}",
+                    .{ block.type_fqn_ctx.fmt(ip), anon_prefix, id },
+                    .no_embedded_nulls,
+                ), .none);
+                break :strat;
+            }
             // Atomic: analysis threads may name types at the same time (issue #7).
             const anon_n = @atomicRmw(u32, &zcu.anon_name_counter, .Add, 1, .monotonic);
             wip.setName(ip, try ip.getOrPutStringFmt(

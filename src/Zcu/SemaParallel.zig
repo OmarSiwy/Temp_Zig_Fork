@@ -66,6 +66,12 @@ pub const Thread = struct {
     /// Units queued by this thread while it was building a type (#6). They are claimed as
     /// `.held` so no other thread starts them before the type is finished.
     held: std.ArrayList(AnalUnit) = .empty,
+    /// Calls from one generic instance to another seen by this thread (#5, part 3). Before the
+    /// serial tail, stored branch quotas are raised along these edges to a fixpoint.
+    quota_edges: std.ArrayList(QuotaEdge) = .empty,
+    /// Content identities computed by this thread (#8). Keys are immutable, so entries never
+    /// go stale within an update.
+    identities: std.AutoHashMapUnmanaged(InternPool.Index, u64) = .empty,
     stats: SemaStats = .{},
 
     comptime {
@@ -75,9 +81,13 @@ pub const Thread = struct {
     fn deinit(t: *Thread, gpa: Allocator) void {
         t.in_progress.deinit(gpa);
         t.held.deinit(gpa);
+        t.quota_edges.deinit(gpa);
+        t.identities.deinit(gpa);
         t.* = undefined;
     }
 };
+
+pub const QuotaEdge = struct { caller: InternPool.Index, callee: InternPool.Index };
 
 pub const ClaimState = enum(u8) {
     /// Queued while its owner was building a type. Released when the type is finished.
@@ -605,8 +615,10 @@ pub fn requeueDeferred(zcu: *Zcu) Allocator.Error!bool {
     const s = &zcu.sema;
     assert(!s.active);
     s.claims.clearRetainingCapacity();
+    defer for (s.threads) |*t| t.quota_edges.clearRetainingCapacity();
     if (s.deferred.items.len == 0) return false;
     const gpa = zcu.gpa;
+    raiseQuotasAlongEdges(zcu);
 
     sortBySourcePosition(zcu, s.deferred.items);
     log.debug("serial tail: retrying {d} units", .{s.deferred.items.len});
@@ -625,35 +637,140 @@ pub fn requeueDeferred(zcu: *Zcu) Allocator.Error!bool {
     return true;
 }
 
-/// Sorts units by a key that does not depend on analysis order: unit kind, then the fully
-/// qualified name of the declaration or type it belongs to.
+/// Records that generic instance `caller` called generic instance `callee` (#5, part 3).
+pub fn noteQuotaEdge(pt: Zcu.PerThread, caller: InternPool.Index, callee: InternPool.Index) Allocator.Error!void {
+    assert(pt.zcu.sema.order_independent);
+    try thread(pt.zcu, pt.tid).quota_edges.append(pt.zcu.gpa, .{ .caller = caller, .callee = callee });
+}
+
+/// Raises each callee's stored branch quota to its caller's, until nothing changes. A generic
+/// instance whose body ran before its highest-quota caller was analyzed then sees that quota
+/// when the serial tail re-runs it, whatever the analysis order was.
+fn raiseQuotasAlongEdges(zcu: *Zcu) void {
+    const ip = &zcu.intern_pool;
+    const io = zcu.comp.io;
+    var changed = true;
+    while (changed) { // ends: quotas only rise, and only to values some caller already holds
+        changed = false;
+        for (zcu.sema.threads) |*t| for (t.quota_edges.items) |e| {
+            const q = zcu.funcInfo(e.caller).branchQuotaUnordered(ip);
+            const callee = zcu.funcInfo(e.callee);
+            if (q > callee.branchQuotaUnordered(ip)) {
+                callee.maxBranchQuota(ip, io, q);
+                changed = true;
+            }
+        };
+    }
+}
+
+/// True when a branch-quota failure in the current unit must be retried in the serial tail
+/// instead of reported (#5, part 3): the unit is a generic instance, whose quota depends on which
+/// callers were analyzed before its body ran.
+pub fn shouldDeferQuotaFailure(zcu: *Zcu, owner: AnalUnit) bool {
+    const s = &zcu.sema;
+    if (!s.order_independent or s.in_serial_tail) return false;
+    const func = switch (owner.unwrap()) {
+        .func => |f| f,
+        else => return false,
+    };
+    return zcu.funcInfo(func).generic_owner != .none;
+}
+
+/// Sorts units by a key that does not depend on analysis order (#5, part 2): the file the unit
+/// is declared in (root, then sub path), the ZIR instruction that declares it, the unit kind, and
+/// finally the fully qualified name. The same key orders tests, global assembly, exports and
+/// errors, so output order does not depend on which thread ran first.
 pub fn sortBySourcePosition(zcu: *Zcu, units: []AnalUnit) void {
     std.mem.sort(AnalUnit, units, zcu, struct {
         fn lessThan(z: *Zcu, a: AnalUnit, b: AnalUnit) bool {
-            const ka = sortKey(z, a);
-            const kb = sortKey(z, b);
-            return switch (std.mem.order(u8, ka.name, kb.name)) {
-                .lt => true,
-                .gt => false,
-                .eq => @backingInt(ka.kind) < @backingInt(kb.kind),
-            };
+            return orderUnits(z, a, b) == .lt;
         }
     }.lessThan);
 }
 
-const SortKey = struct { name: []const u8, kind: AnalUnit.Kind };
+/// Total order over units used by `sortBySourcePosition`. Never reads an InternPool index value.
+pub fn orderUnits(zcu: *Zcu, a: AnalUnit, b: AnalUnit) std.math.Order {
+    const ka = sortKey(zcu, a);
+    const kb = sortKey(zcu, b);
+    return orderKeys(ka, kb);
+}
 
-fn sortKey(zcu: *Zcu, unit: AnalUnit) SortKey {
+pub const SortKey = struct {
+    /// `Compilation.Path.Root` as an integer, or `maxInt` when the unit has no source location.
+    root: u32,
+    sub_path: []const u8,
+    /// ZIR instruction index; instructions are emitted in source order within a file.
+    inst: u32,
+    kind: AnalUnit.Kind,
+    name: []const u8,
+};
+
+pub fn orderKeys(ka: SortKey, kb: SortKey) std.math.Order {
+    return std.math.order(ka.root, kb.root).differ() orelse
+        std.mem.order(u8, ka.sub_path, kb.sub_path).differ() orelse
+        std.math.order(ka.inst, kb.inst).differ() orelse
+        std.math.order(@backingInt(ka.kind), @backingInt(kb.kind)).differ() orelse
+        std.mem.order(u8, ka.name, kb.name);
+}
+
+/// Key of a tracked ZIR instruction plus a tie-break name. Used for things that are not units,
+/// such as exports and test functions.
+pub fn instKey(zcu: *Zcu, tracked: ?InternPool.TrackedInst.Index, kind: AnalUnit.Kind, name: []const u8) SortKey {
     const ip = &zcu.intern_pool;
-    const name: []const u8 = switch (unit.unwrap()) {
-        .nav_val, .nav_ty => |nav| ip.getNav(nav).fqn.toSlice(ip),
-        .func => |func| ip.getNav(zcu.funcInfo(func).owner_nav).fqn.toSlice(ip),
-        .type_layout, .struct_defaults => |ty| Type.fromInterned(ty).containerTypeName(ip).fqn.toSlice(ip),
-        .@"comptime" => |cu| Type.fromInterned(zcu.namespacePtr(ip.getComptimeUnit(cu).namespace).owner_type)
-            .containerTypeName(ip).fqn.toSlice(ip),
-        .memoized_state => |stage| @tagName(stage),
+    const full = if (tracked) |t| t.resolveFull(ip) else null;
+    const f = full orelse return .{ .root = std.math.maxInt(u32), .sub_path = "", .inst = 0, .kind = kind, .name = name };
+    const path = zcu.fileByIndex(f.file).path;
+    return .{
+        .root = @backingInt(path.root),
+        .sub_path = path.sub_path,
+        .inst = @backingInt(f.inst),
+        .kind = kind,
+        .name = name,
     };
-    return .{ .name = name, .kind = unit.kind };
+}
+
+pub fn sortKey(zcu: *Zcu, unit: AnalUnit) SortKey {
+    const ip = &zcu.intern_pool;
+    return switch (unit.unwrap()) {
+        .nav_val, .nav_ty => |nav| navKey(zcu, nav, unit.kind),
+        .func => |func| navKey(zcu, zcu.funcInfo(func).owner_nav, unit.kind),
+        .type_layout, .struct_defaults => |ty| instKey(
+            zcu,
+            Type.fromInterned(ty).typeDeclInst(zcu),
+            unit.kind,
+            Type.fromInterned(ty).containerTypeName(ip).fqn.toSlice(ip),
+        ),
+        .@"comptime" => |cu| instKey(zcu, ip.getComptimeUnit(cu).zir_index, unit.kind, ""),
+        .memoized_state => |stage| .{ .root = 0, .sub_path = "", .inst = 0, .kind = unit.kind, .name = @tagName(stage) },
+    };
+}
+
+pub fn navKey(zcu: *Zcu, nav_index: InternPool.Nav.Index, kind: AnalUnit.Kind) SortKey {
+    const ip = &zcu.intern_pool;
+    const nav = ip.getNav(nav_index);
+    return instKey(zcu, nav.srcInst(ip), kind, nav.fqn.toSlice(ip));
+}
+
+/// Puts outputs that analysis filled in thread order into source order (#5, part 2):
+/// the test list and global assembly. Called once, after the serial tail.
+pub fn sortOutputs(zcu: *Zcu) Allocator.Error!void {
+    assert(zcu.sema.order_independent and !zcu.sema.active);
+    const TestOrder = struct {
+        zcu: *Zcu,
+        keys: []const InternPool.Nav.Index,
+        pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            return orderKeys(navKey(ctx.zcu, ctx.keys[a], .nav_val), navKey(ctx.zcu, ctx.keys[b], .nav_val)) == .lt;
+        }
+    };
+    zcu.test_functions.sort(TestOrder{ .zcu = zcu, .keys = zcu.test_functions.keys() });
+    const AsmOrder = struct {
+        zcu: *Zcu,
+        keys: []const AnalUnit,
+        pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            return orderUnits(ctx.zcu, ctx.keys[a], ctx.keys[b]) == .lt;
+        }
+    };
+    zcu.global_assembly.sort(AsmOrder{ .zcu = zcu, .keys = zcu.global_assembly.keys() });
 }
 
 /// Debugging aid for #4: returns true when this unit should be deferred on purpose.

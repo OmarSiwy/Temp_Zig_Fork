@@ -130,10 +130,11 @@ fn lowerExprAnonResTy(self: *LowerZon, node: Zoir.Node.Index) CompileError!Inter
             const struct_ty: Type = switch (try ip.getReifiedStructType(gpa, io, pt.tid, .{
                 .zir_index = self.tracked_inst,
                 .type_hash = hash: {
-                    var hasher: std.hash.Wyhash = .init(0);
-                    hasher.update(std.mem.asBytes(&node));
-                    hasher.update(std.mem.sliceAsBytes(elems));
-                    hasher.update(std.mem.sliceAsBytes(init.names));
+                    var hasher: Sema.TypeHasher = .init(pt);
+                    hasher.h.update(std.mem.asBytes(&node));
+                    try hasher.slice(elems);
+                    // ZOIR string indices are local to the file, so they are already stable.
+                    hasher.h.update(std.mem.sliceAsBytes(init.names));
                     break :hash hasher.final();
                 },
                 .fields_len = @intCast(init.names.len),

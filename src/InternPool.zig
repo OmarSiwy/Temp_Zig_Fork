@@ -9732,7 +9732,15 @@ pub const GetFuncInstanceKey = struct {
     is_noinline: bool,
     generic_owner: Index,
     inferred_error_set: bool,
-    anon_name_counter: *u32,
+    name_suffix: NameSuffix,
+};
+
+/// How a made-up name is made unique (issue #8). `counter` is upstream's behaviour: the next value
+/// of a shared counter, which depends on analysis order. `hash` is a content identity from
+/// `Zcu/Identity.zig`, used when analysis order must not change names.
+pub const NameSuffix = union(enum) {
+    counter: *u32,
+    hash: u64,
 };
 
 pub fn getFuncInstance(
@@ -9810,7 +9818,7 @@ pub fn getFuncInstance(
         generic_owner,
         func_index,
         func_extra_index,
-        arg.anon_name_counter,
+        arg.name_suffix,
     );
     return gop.put();
 }
@@ -9965,7 +9973,7 @@ fn getFuncInstanceIes(
         generic_owner,
         func_index,
         func_extra_index,
-        arg.anon_name_counter,
+        arg.name_suffix,
     );
 
     func_gop.putFinal(func_index);
@@ -9984,17 +9992,21 @@ fn finishFuncInstance(
     generic_owner: Index,
     func_index: Index,
     func_extra_index: u32,
-    anon_name_counter: *u32,
+    name_suffix: NameSuffix,
 ) Allocator.Error!void {
     const fn_owner_nav = ip.getNav(ip.funcDeclInfo(generic_owner).owner_nav);
     const fn_namespace = fn_owner_nav.analysis.?.namespace;
 
     // TODO: improve this name
-    // Atomic: analysis threads may create instances at the same time.
-    const anon_n = @atomicRmw(u32, anon_name_counter, .Add, 1, .monotonic);
-    const nav_name = try ip.getOrPutStringFmt(gpa, io, tid, "{f}__func_{d}", .{
-        fn_owner_nav.name.fmt(ip), anon_n,
-    }, .no_embedded_nulls);
+    const nav_name = switch (name_suffix) {
+        // Atomic: analysis threads may create instances at the same time.
+        .counter => |counter| try ip.getOrPutStringFmt(gpa, io, tid, "{f}__func_{d}", .{
+            fn_owner_nav.name.fmt(ip), @atomicRmw(u32, counter, .Add, 1, .monotonic),
+        }, .no_embedded_nulls),
+        .hash => |hash| try ip.getOrPutStringFmt(gpa, io, tid, "{f}__func_{x:0>16}", .{
+            fn_owner_nav.name.fmt(ip), hash,
+        }, .no_embedded_nulls),
+    };
     const nav_fqn = try ip.namespacePtr(fn_namespace).internFullyQualifiedName(ip, gpa, io, tid, nav_name);
     const nav_index = try ip.createNav(gpa, io, tid, nav_name, nav_fqn, .{
         .type = ip.typeOf(func_index),

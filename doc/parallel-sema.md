@@ -24,12 +24,16 @@ a file can change it.
 
 | # | Difference | Status in this branch |
 |---|---|---|
-| 1 | Error integers and error-set order, for error names that exist only at comptime (for example built with `@field`). | Can differ today. P4 seeds names from source, so only comptime-only names stay order-dependent. |
-| 2 | Which unit a dependency-loop error message starts from. | Can differ. |
+| 1 | Error integers and error-set order, for error names that exist only at comptime (for example built with `@field`, or written only as `anyerror.Foo`). | Every other error name is interned from ZIR before analysis, files sorted by path (P4). |
+| 2 | Which unit a dependency-loop error message starts from, compared with one thread. | Fixed across N > 1 runs: loops start at their first unit in source order. |
 | 3 | The "referenced by" notes that go through a shared comptime call. | Can differ. |
-| 4 | Branch quota of generic instances: a program that fails with "evaluation exceeded N backwards branches" on one thread because of declaration order can compile with N threads. | P4, not implemented yet. Until then the result can change from run to run. |
-| 5 | Names of anonymous types: `a__struct_123` gets a hash suffix when N > 1. | P7, not implemented yet. Until then the numbers depend on order. |
-| 6 | Order of tests and of global assembly blocks: sorted by source position when N > 1. | Sorted when the serial tail runs. Full sorting arrives with P4. |
+| 4 | Branch quota of generic instances: a program that fails with "evaluation exceeded N backwards branches" on one thread because of declaration order compiles with N threads. | A quota failure in a generic instance is retried after all callers, with quotas raised along instance-to-instance calls (P4). |
+| 5 | Names of anonymous types and generic instances get a 16-digit content hash instead of a counter: `f__struct_2` becomes `f__struct_0274335d958f92ac`, `id__func_0` becomes `id__func_<hash>`. | Done (P7). Linker-made names (`__anon_N` in the new ELF linker) and LLVM duplicate numbering still use arrival order. |
+| 6 | Order of tests, global assembly, exports, and codegen, type and export errors: sorted by source position when N > 1. | Done (P4). |
+
+The same rules apply to `--debug-sema-order=shuffle:SEED` with one thread, which is how they are
+tested: `test/sema_order/run.sh <zig> [reference-zig]` checks each example under 16 shuffled
+orders and 6 runs with 4 threads.
 
 ## Debug flags
 

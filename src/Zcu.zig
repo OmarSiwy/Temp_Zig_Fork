@@ -45,6 +45,7 @@ const debugLogScopeEnabled = @import("main.zig").debugLogScopeEnabled;
 const dev = @import("dev.zig");
 const Zoir = std.zig.Zoir;
 pub const SemaParallel = @import("Zcu/SemaParallel.zig");
+pub const Identity = @import("Zcu/Identity.zig");
 const ZonGen = std.zig.ZonGen;
 
 comptime {
@@ -5173,8 +5174,26 @@ pub fn addDependencyLoopErrors(zcu: *Zcu, eb: *std.zig.ErrorBundle.Wip) Allocato
     var units: std.ArrayList(AnalUnit) = .empty;
     defer units.deinit(gpa);
 
-    // TODO: sort the dependency loops somehow to make the error bundle reproducible
-    for (zcu.dependency_loops.keys()) |arbitrary_unit| {
+    // With `order_independent` (issue #5), each loop starts from its first unit in source order
+    // and loops are reported in source order, so the bundle does not depend on analysis order.
+    // Otherwise the map order is kept, as upstream does.
+    var loop_starts: std.ArrayList(AnalUnit) = .empty;
+    defer loop_starts.deinit(gpa);
+    try loop_starts.appendSlice(gpa, zcu.dependency_loops.keys());
+    if (zcu.sema.order_independent) {
+        for (loop_starts.items) |*start| {
+            var cur = start.*;
+            var best = cur;
+            while (true) { // ends: `dependency_loop_nodes` forms a cycle through `start`
+                cur = zcu.dependency_loop_nodes.get(cur).?.unit;
+                if (cur == start.*) break;
+                if (SemaParallel.orderUnits(zcu, cur, best) == .lt) best = cur;
+            }
+            start.* = best;
+        }
+        SemaParallel.sortBySourcePosition(zcu, loop_starts.items);
+    }
+    for (loop_starts.items) |arbitrary_unit| {
         units.clearRetainingCapacity();
 
         var cur = arbitrary_unit;

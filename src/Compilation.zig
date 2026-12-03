@@ -4098,14 +4098,21 @@ pub fn getAllErrorsAlloc(comp: *Compilation) Allocator.Error!ErrorBundle {
             added_any_analysis_error = true;
         }
         try zcu.addDependencyLoopErrors(&bundle);
-        for (zcu.failed_codegen.values()) |error_msg| {
-            try addModuleErrorMsg(zcu, &bundle, error_msg.*, false);
-        }
-        for (zcu.failed_types.values()) |error_msg| {
-            try addModuleErrorMsg(zcu, &bundle, error_msg.*, false);
-        }
-        for (zcu.failed_exports.values()) |value| {
-            try addModuleErrorMsg(zcu, &bundle, value.*, false);
+        // With `order_independent` (issue #5), these maps were filled in thread order, so
+        // their errors are reported sorted, like `failed_analysis` above.
+        for ([_][]const *Zcu.ErrorMsg{
+            zcu.failed_codegen.values(),
+            zcu.failed_types.values(),
+            zcu.failed_exports.values(),
+        }) |error_msgs| {
+            const sorted = try gpa.dupe(*Zcu.ErrorMsg, error_msgs);
+            defer gpa.free(sorted);
+            if (zcu.sema.order_independent) std.mem.sort(*Zcu.ErrorMsg, sorted, zcu, struct {
+                fn lessThan(z: *Zcu, a: *Zcu.ErrorMsg, b: *Zcu.ErrorMsg) bool {
+                    return Zcu.ErrorMsg.order(a, b, z) == .lt;
+                }
+            }.lessThan);
+            for (sorted) |error_msg| try addModuleErrorMsg(zcu, &bundle, error_msg.*, false);
         }
 
         const actual_error_count = zcu.intern_pool.global_error_set.getNamesFromMainThread().len;
