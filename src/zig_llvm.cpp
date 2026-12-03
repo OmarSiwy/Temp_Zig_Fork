@@ -597,11 +597,19 @@ struct LinkDiagnosticHandler : public ZigDiagnosticHandler {
 };
 } // end anonymous namespace
 
-// Puts functions and global variables into an order that depends only on the content of the module.
+// Puts functions, aliases and global variables into an order that depends only on the content of the module.
 // The parts were filled by several threads, so their order, and that of the joined module, differs
 // between runs, while the optimizer visits functions and globals in module order.
 static void sortModule(Module &m) {
     m.getFunctionList().sort([](const Function &a, const Function &b) { return a.getName() < b.getName(); });
+
+    std::vector<GlobalAlias *> aliases;
+    for (GlobalAlias &alias : m.aliases()) aliases.push_back(&alias);
+    llvm::sort(aliases, [](const GlobalAlias *a, const GlobalAlias *b) { return a->getName() < b->getName(); });
+    for (GlobalAlias *alias : aliases) {
+        m.removeAlias(alias);
+        m.insertAlias(alias);
+    }
 
     std::vector<GlobalVariable *> order;
     order.reserve(m.global_size());

@@ -4113,7 +4113,12 @@ pub const Object = struct {
         const builder = &o.builder;
         if (o.errors_len_variable == .none) {
             const llvm_err_int_ty = try o.errorIntType(.in_memory);
-            const name = try builder.strtabString("__zig_errors_len");
+            // Every part has its own. If the names were equal, LLVM would number them when it joins the
+            // parts, and the numbers could differ between runs.
+            const name = if (o.isShared())
+                try builder.strtabStringFmt("__zig_errors_len.part{d}", .{o.part})
+            else
+                try builder.strtabString("__zig_errors_len");
             const llvm_variable = try builder.addVariable(name, llvm_err_int_ty, .default);
             llvm_variable.setMutability(.constant, builder);
             llvm_variable.setAlignment(Type.errorAbiAlignment(o.zcu).toLlvm(), builder);

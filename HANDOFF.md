@@ -217,6 +217,9 @@ Steps:
    first (`ZigLLVMLinkParts`). With parts above 1, LLVM has the `separate_thread` feature, which is what
    lets `semaWorkerCount` use analysis threads. Run `test/llvm_parts/run.sh <zig>`, then the behavior
    tests with `ZIG_LLVM_PARTS=4 ZIG_SEMA_THREADS=4`.
+   Known gap: if two `@extern` calls name one symbol with different types, their placeholders have the
+   same name, so `Object.declareForeignNavs` cannot order them by content. Arrival order decides whose
+   type and attributes the LLVM declaration gets, in Debug and in release modes.
 7. **`-fllvm-split=thin`**: ThinLTO pre-link pipeline with summaries in `zig_llvm.cpp`; LLD
    path for ELF, COFF and Wasm; `ThinLTOCodeGenerator` for Mach-O.
 
