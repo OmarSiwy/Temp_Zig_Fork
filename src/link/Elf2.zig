@@ -12536,7 +12536,12 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     const reproducible = if (comp.zcu) |zcu| zcu.sema.reproducible() else false;
     if (reproducible) try elf.canonicalize(arena, comp.zcu.?);
     try elf.updateSegmentLoadAddresses();
+    // `canonicalize` left `.rela.dyn` no spare entry (`trimLeafNodes`).
+    const rela_dyn_size = if (elf.reproducibleDynamic()) elf.shndx.rela_dyn.size(elf) else 0;
     while (try elf.idle()) {}
+    if (elf.reproducibleDynamic() and elf.shndx.rela_dyn.size(elf) != rela_dyn_size) {
+        return diags.fail("a dynamic relocation was added after the layout was fixed", .{});
+    }
 
     if (elf.ehdrType() != .REL) {
         assert(elf.shndx.got.size(elf) == elf.got.count() * elf.targetPtrSize());
@@ -12883,10 +12888,41 @@ fn canonicalize(elf: *Elf, arena: std.mem.Allocator, zcu: *Zcu) Error!void {
     elf.bss_moved = true;
 }
 
+/// The size that the node of a table of dynamic linking needs, or `null` for any other section and
+/// without `reproducibleDynamic`.
+fn dynamicTableSize(elf: *const Elf, shndx: Section.Index) ?u64 {
+    if (!elf.reproducibleDynamic()) return null;
+    // The header of `.hash` does not count the buckets that `ensureDynsymHashCapacity` added, and
+    // the header of `.plt.sec` may hold the size of its node (`flushResized`).
+    if (shndx == elf.shndx.hash) switch (elf.targetDynsymHashInfo()) {
+        inline else => |info| {
+            const hash_slice: []align(@sizeOf(info.Int())) const u8 = @alignCast(shndx.node(elf).sliceConst(&elf.mf));
+            const header: *const info.Header() = @ptrCast(hash_slice[0..@sizeOf(info.Header())]);
+            const entries: u64 = @as(u64, elf.targetLoad(&header.nbucket)) + elf.targetLoad(&header.nchain);
+            return @sizeOf(info.Header()) + @sizeOf(info.Int()) * entries;
+        },
+    };
+    if (shndx == elf.shndx.plt_sec) return elf.plt.count() * elf.targetPltInfo().plt_sec.?.entry_size;
+    for ([_]Section.Index{
+        elf.shndx.dynsym,
+        elf.shndx.gnu_version,
+        elf.shndx.gnu_version_d,
+        elf.shndx.gnu_version_r,
+        elf.shndx.rela_dyn,
+        elf.shndx.rela_plt,
+        elf.shndx.plt,
+        elf.shndx.got_plt,
+    }) |table| {
+        if (shndx == table) return shndx.size(elf);
+    }
+    return null;
+}
+
 /// Leaf nodes grow by a factor, so how much unused space they end in depends on arrival order.
 /// Shrinks the ones whose used size is known to that size.
 ///
-/// `.rela.dyn` keeps its spare entries: `updateGotEntry` and `Reloc.apply` may still need them.
+/// Without `reproducibleDynamic`, `.rela.dyn` keeps its spare entries: `updateGotEntry` may still
+/// need them. With it, no entry is free and none is added later, which `flushInner` checks.
 fn trimLeafNodes(elf: *Elf) Error!void {
     for (0..elf.nodes.len) |node_index| {
         const ni: MappedFile.Node.Index = @fromBackingInt(@intCast(node_index));
@@ -12900,7 +12936,8 @@ fn trimLeafNodes(elf: *Elf) Error!void {
             .custom_section => |shndx| if (shndx == .symtab or shndx == elf.shndx.got)
                 shndx.size(elf)
             else
-                continue,
+                elf.dynamicTableSize(shndx) orelse continue,
+            .well_known_section => |shndx| elf.dynamicTableSize(shndx) orelse continue,
             .shdr => switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 inline else => |class| @sizeOf(class.ElfN().Shdr) * (1 + elf.shdrs.items.len),
