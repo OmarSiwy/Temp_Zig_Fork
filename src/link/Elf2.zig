@@ -12489,7 +12489,6 @@ pub fn flush(
 fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node) Error!void {
     const comp = elf.base.comp;
     const diags = &comp.link_diags;
-    _ = arena;
 
     const flush_prog_node = prog_node.start("ELF Flush", 0);
     defer flush_prog_node.end();
@@ -12510,6 +12509,8 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
 
     try elf.flushFiles();
     try elf.prepareDynamic();
+    const reproducible = if (comp.zcu) |zcu| zcu.sema.reproducible() else false;
+    if (reproducible) try elf.canonicalize(arena, comp.zcu.?);
     try elf.updateSegmentLoadAddresses();
     while (try elf.idle()) {}
 
@@ -12577,6 +12578,9 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         inline else => |ehdr| elf.targetStore(&ehdr.entry, @intCast(entry_addr)),
     }
 
+    // Symbol indices in memory no longer match the file after this, so it must come last.
+    if (reproducible) try elf.sortSymtab(arena);
+
     try elf.mf.flush();
 
     if (elf.options.enable_link_snapshots) {
@@ -12584,6 +12588,443 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
             error.Canceled => |e| return e,
             else => |e| return diags.fail("dumping link snapshot failed: {t}", .{e}),
         };
+    }
+}
+
+/// Puts the layout of the file into an order which does not depend on the order in which link tasks
+/// arrived (issue #12). Called once, after the last change to the node tree and before addresses
+/// are assigned. The caller must call `sortSymtab` after the last `idle`.
+///
+/// Covered: the order of sections, input sections, and declarations, the sizes of nodes, the GOT,
+/// and segment addresses. `Zcu.SemaParallel.reproducibleSupported` says what is not covered.
+fn canonicalize(elf: *Elf, arena: std.mem.Allocator, zcu: *const Zcu) Error!void {
+    // Relocatables and archives are not covered (their relocation sections follow arrival order).
+    if (elf.archive != null or elf.ehdrType() == .REL) return;
+
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    const gpa = elf.base.comp.gpa;
+
+    try elf.trimLeafNodes();
+    try elf.sortGot(arena, zcu);
+    for (0..elf.nodes.len) |node_index| {
+        const ni: MappedFile.Node.Index = @fromBackingInt(@intCast(node_index));
+        if (elf.getNode(ni) == .deleted) continue;
+        try elf.sortChildNodes(arena, zcu, ni);
+    }
+    try elf.mf.compact(gpa);
+
+    // `compact` zeroed the bytes between nodes, but debug sections need padding entries there. The
+    // sizes of sections which end in one of these nodes also depend on the node's offset, which
+    // only `flushResized` and `flushPadding` write.
+    for (0..elf.nodes.len) |node_index| {
+        const ni: MappedFile.Node.Index = @fromBackingInt(@intCast(node_index));
+        switch (elf.getNode(ni)) {
+            .deleted,
+            .archive,
+            .archive_header,
+            .archive_input_member,
+            .archive_elf_member_header,
+            .elf,
+            .ehdr,
+            .shdr,
+            .segment,
+            .well_known_section,
+            .custom_section,
+            .input_section,
+            .compile_unit_range,
+            .zav_range_end,
+            .nav,
+            .uav,
+            .lazy_code,
+            .lazy_const_data,
+            => {},
+
+            .merge_section,
+            .debug_abbrev,
+            .debug_addr,
+            .eh_frame_cie,
+            .eh_frame_fde,
+            .eh_frame_footer,
+            .debug_frame_cie,
+            .debug_frame_fde,
+            .debug_info_header,
+            .debug_info_module,
+            .debug_info_module_header,
+            .debug_info_qualified_type,
+            .debug_info_const,
+            .debug_info_global,
+            .debug_info_func,
+            .debug_info_decl,
+            .debug_info_footer,
+            .debug_line_header,
+            .debug_line_func,
+            .debug_rnglists_header,
+            .debug_rnglists_compile_unit,
+            .debug_rnglists_module,
+            .debug_str_offsets,
+            => try ni.resized(gpa, &elf.mf),
+        }
+    }
+
+    // Existing segment addresses depend on how often each segment outgrew its place. Forget them,
+    // so that `updateSegmentLoadAddresses` assigns all of them from the file offsets alone.
+    switch (elf.phdrSlice()) {
+        inline else => |phdr| for (phdr, elf.phdrs) |*ph, segment_oni| {
+            switch (elf.targetLoad(&ph.type)) {
+                .NULL, .LOAD => {},
+                else => continue,
+            }
+            elf.targetStore(&ph.vaddr, 0);
+            elf.targetStore(&ph.paddr, 0);
+            try segment_oni.unwrap().?.childrenMoved(gpa, &elf.mf);
+        },
+    }
+    elf.bss_moved = true;
+}
+
+/// Leaf nodes grow by a factor, so how much unused space they end in depends on arrival order.
+/// Shrinks the ones whose used size is known to that size.
+///
+/// `.rela.dyn` keeps its spare entries: `updateGotEntry` and `Reloc.apply` may still need them.
+fn trimLeafNodes(elf: *Elf) Error!void {
+    for (0..elf.nodes.len) |node_index| {
+        const ni: MappedFile.Node.Index = @fromBackingInt(@intCast(node_index));
+        const node = elf.getNode(ni);
+        if (node == .deleted) continue;
+        if (ni.first(&elf.mf) != .none) continue;
+        const used_size: u64 = switch (node) {
+            inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().size(elf),
+            .eh_frame_fde, .debug_frame_fde => |fi| fi.ptr(&elf.dwarf).fde_size,
+            .merge_section => |msi| msi.ptr(elf).free_list.items[0],
+            .custom_section => |shndx| if (shndx == .symtab)
+                shndx.size(elf)
+            else if (shndx == elf.shndx.got)
+                // Not `shndx.size(elf)`, which counts a TLSGD pair as one entry.
+                elf.got.count() * elf.targetPtrSize()
+            else
+                continue,
+            .shdr => switch (elf.identClass()) {
+                .NONE, _ => unreachable,
+                inline else => |class| @sizeOf(class.ElfN().Shdr) * (1 + elf.shdrs.items.len),
+            },
+            else => continue,
+        };
+        try ni.resizeLeaf(elf.base.comp.gpa, &elf.mf, ni.alignment(&elf.mf).forward(used_size));
+    }
+}
+
+/// Position of a node among its siblings. `rank` groups nodes by kind, so that `key` only compares
+/// nodes of the same kind.
+const NodeSortKey = struct {
+    rank: enum(u8) { segment, section, shdr, input_section, merge_section, range, nav, constant, func, global, other },
+    /// `index` is the `MappedFile.Node.Index`, which is not part of the order.
+    key: link.SortKey,
+
+    fn lessThan(_: void, a: NodeSortKey, b: NodeSortKey) bool {
+        if (a.rank != b.rank) return @backingInt(a.rank) < @backingInt(b.rank);
+        return link.SortKey.lessThan({}, a.key, b.key);
+    }
+};
+
+fn nodeSortKey(elf: *const Elf, zcu: *const Zcu, ni: MappedFile.Node.Index) NodeSortKey {
+    const ip = &zcu.intern_pool;
+    const node = elf.getNode(ni);
+    const nav_index: InternPool.Nav.Index = switch (node) {
+        // These tables are filled before any declaration arrives, or (for sections which a
+        // `linksection` creates) are listed as not covered.
+        .segment => |phndx| return .{ .rank = .segment, .key = .{
+            .bytes = "",
+            .identity = phndx,
+            .index = @backingInt(ni),
+        } },
+        .well_known_section, .custom_section => |shndx| return .{ .rank = .section, .key = .{
+            .bytes = "",
+            .identity = @backingInt(shndx),
+            .index = @backingInt(ni),
+        } },
+        .input_section => |isi| return .{ .rank = .input_section, .key = .{
+            .bytes = "",
+            .identity = @backingInt(isi),
+            .index = @backingInt(ni),
+        } },
+        .merge_section => |msi| return .{ .rank = .merge_section, .key = .{
+            .bytes = "",
+            .identity = @backingInt(msi),
+            .index = @backingInt(ni),
+        } },
+        // At most one per section, so there is nothing to compare.
+        .compile_unit_range => return .{ .rank = .range, .key = .{
+            .bytes = "",
+            .identity = 0,
+            .index = @backingInt(ni),
+        } },
+        .shdr => return .{ .rank = .shdr, .key = .{
+            .bytes = "",
+            .identity = 0,
+            .index = @backingInt(ni),
+        } },
+
+        inline .uav, .lazy_code, .lazy_const_data => |mi| return .{
+            .rank = .constant,
+            .key = .{
+                // These names already end in the content identity.
+                .bytes = elf.symbolName(mi.zav(elf).symbol().index()),
+                .identity = 0,
+                .index = @backingInt(ni),
+            },
+        },
+
+        .nav => |nmi| nmi.nav(elf),
+        .eh_frame_fde, .debug_frame_fde, .debug_info_func, .debug_line_func => |fi| fi.nav(&elf.dwarf),
+        .debug_info_global => |gi| gi.nav(&elf.dwarf),
+
+        // The order is stable, so these stay in arrival order after everything else.
+        else => return .{ .rank = .other, .key = .{
+            .bytes = "",
+            .identity = 0,
+            .index = @backingInt(ni),
+        } },
+    };
+    return .{
+        .rank = switch (node) {
+            .nav => .nav,
+            .debug_info_global => .global,
+            else => .func,
+        },
+        .key = .{
+            .bytes = ip.getNav(nav_index).fqn.toSlice(ip),
+            .identity = Zcu.Identity.ofNavUncached(zcu, nav_index),
+            .index = @backingInt(ni),
+        },
+    };
+}
+
+/// Puts the floating children of `parent_ni` into key order. Offsets are stale until
+/// `MappedFile.compact`.
+fn sortChildNodes(
+    elf: *Elf,
+    arena: std.mem.Allocator,
+    zcu: *const Zcu,
+    parent_ni: MappedFile.Node.Index,
+) Error!void {
+    var keys: std.ArrayList(NodeSortKey) = .empty;
+    defer keys.deinit(arena);
+    var child_oni = parent_ni.first(&elf.mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(&elf.mf)) {
+        if (child_ni.position(&elf.mf) != .floating) continue;
+        try keys.append(arena, elf.nodeSortKey(zcu, child_ni));
+    }
+    if (keys.items.len < 2) return;
+
+    std.mem.sort(NodeSortKey, keys.items, {}, NodeSortKey.lessThan);
+
+    const order = try arena.alloc(MappedFile.Node.Index, keys.items.len);
+    defer arena.free(order);
+    for (order, keys.items) |*child_ni, key| child_ni.* = @fromBackingInt(key.key.index);
+    try elf.mf.permuteChildren(elf.base.comp.gpa, parent_ni, order);
+}
+
+fn symbolName(elf: *const Elf, sym_index: Symbol.Index) []const u8 {
+    const name_ref: Section.Merge.Entry.Ref(.strtab) = @fromBackingInt(switch (elf.symPtr(sym_index)) {
+        inline else => |sym| elf.targetLoad(&sym.name),
+    });
+    return name_ref.slice(elf);
+}
+
+/// Puts GOT entries into the order of the symbols they serve. Code finds its entry by looking up
+/// `elf.got` whenever a relocation is applied, so marking `.got` as moved, which re-applies every
+/// relocation in `elf.got_relocs`, is enough to make code use the new positions.
+fn sortGot(elf: *Elf, arena: std.mem.Allocator, zcu: *const Zcu) Error!void {
+    const gpa = elf.base.comp.gpa;
+    const ip = &zcu.intern_pool;
+
+    const Entry = struct {
+        key: link.SortKey,
+        tag: u8,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            if (link.SortKey.lessThan({}, a.key, b.key)) return true;
+            if (link.SortKey.lessThan({}, b.key, a.key)) return false;
+            return a.tag < b.tag;
+        }
+    };
+    var entries: std.ArrayList(Entry) = .empty;
+    defer entries.deinit(arena);
+    for (elf.got.keys(), 0..) |got_key, got_index| {
+        const symbol: Symbol.Id, const tag: u8 = switch (got_key) {
+            .reserved, .section => continue, // created by `initHeaders`; the ABI fixes their place
+            .tlsgd1 => continue, // follows its `.tlsgd0`
+            .symbol => |symbol| .{ symbol, 0 },
+            .tpoff => |symbol| .{ symbol, 1 },
+            .tlsgd0 => |symbol| .{ symbol, 2 },
+        };
+        const name: []const u8, const identity: u64 = switch (symbol.unwrap()) {
+            // Names of globals are unique among globals.
+            .global => |gsi| .{ gsi.rawName(elf).slice(elf), std.math.maxInt(u64) },
+            .local => |lsi| local: {
+                const name = elf.symbolName(lsi.index());
+                const ni = lsi.index().ptr(elf).node.unwrap() orelse
+                    break :local .{ name, @backingInt(lsi) };
+                break :local switch (elf.getNode(ni)) {
+                    .nav => |nmi| .{
+                        ip.getNav(nmi.nav(elf)).fqn.toSlice(ip),
+                        Zcu.Identity.ofNavUncached(zcu, nmi.nav(elf)),
+                    },
+                    .uav, .lazy_code, .lazy_const_data => .{ name, 0 },
+                    // Local symbols of link inputs, which are loaded before any declaration.
+                    else => .{ name, @backingInt(lsi) },
+                };
+            },
+        };
+        try entries.append(arena, .{
+            .key = .{ .bytes = name, .identity = identity, .index = @intCast(got_index) },
+            .tag = tag,
+        });
+    }
+    if (entries.items.len < 2) return;
+    std.mem.sort(Entry, entries.items, {}, Entry.lessThan);
+
+    try elf.shndx.got.node(elf).moved(gpa, &elf.mf);
+
+    var sorted: @TypeOf(elf.got) = .empty;
+    try sorted.ensureTotalCapacity(gpa, elf.got.count());
+    for (elf.got.keys(), elf.got.values()) |got_key, rela_index| switch (got_key) {
+        .reserved, .section => sorted.putAssumeCapacityNoClobber(got_key, rela_index),
+        .symbol, .tpoff, .tlsgd0, .tlsgd1 => {},
+    };
+    for (entries.items) |entry| {
+        const got_index = entry.key.index;
+        const got_key = elf.got.keys()[got_index];
+        sorted.putAssumeCapacityNoClobber(got_key, elf.got.values()[got_index]);
+        if (got_key == .tlsgd0) {
+            assert(elf.got.keys()[got_index + 1] == .tlsgd1);
+            sorted.putAssumeCapacityNoClobber(
+                elf.got.keys()[got_index + 1],
+                elf.got.values()[got_index + 1],
+            );
+        }
+    }
+    assert(sorted.count() == elf.got.count());
+    elf.got.deinit(gpa);
+    elf.got = sorted;
+    for (0..elf.got.count()) |got_index| elf.updateGotEntry(got_index);
+}
+
+/// Puts `.symtab` into a fixed order and rebuilds `.strtab` in that order.
+///
+/// This edits the finished bytes and does not update `elf.symtab`, `elf.globals`, or any
+/// `Symbol.Id`, so nothing may look at symbols afterwards. That is sound because `.symtab` indices
+/// appear nowhere else in an `ET_EXEC` or `ET_DYN` file (runtime relocations use `.dynsym`), and
+/// because incremental builds are never reproducible, so the linker does not run again.
+fn sortSymtab(elf: *Elf, arena: std.mem.Allocator) Error!void {
+    if (elf.archive != null or elf.ehdrType() == .REL) return;
+
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    const Key = struct {
+        rank: enum(u8) {
+            /// The null symbol, section symbols, and locals of link inputs, in their current order.
+            fixed,
+            /// The local symbol of a nav, uav, or lazy symbol.
+            zav,
+            /// A global with hidden visibility, which ELF requires to be among the locals.
+            demoted,
+            global,
+        },
+        name: []const u8,
+        value: u64,
+        size: u64,
+        index: u32,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            if (a.rank != b.rank) return @backingInt(a.rank) < @backingInt(b.rank);
+            if (a.rank == .fixed) return a.index < b.index;
+            switch (std.mem.order(u8, a.name, b.name)) {
+                .lt => return true,
+                .gt => return false,
+                .eq => {},
+            }
+            // Addresses are already in a fixed order, so they separate declarations of equal name.
+            if (a.value != b.value) return a.value < b.value;
+            return a.size < b.size;
+        }
+    };
+
+    const strtab = Section.Merge.Index.strtab.ptr(elf).node.slice(&elf.mf);
+    const old_strtab = try arena.dupe(u8, strtab);
+
+    const keys = try arena.alloc(Key, elf.symtab.items.len);
+    for (keys, elf.symtab.items, 0..) |*key, symbol, index| {
+        const value: u64, const size: u64, const name: u32 = switch (elf.symPtr(@fromBackingInt(@intCast(index)))) {
+            inline else => |sym| .{
+                elf.targetLoad(&sym.value),
+                elf.targetLoad(&sym.size),
+                elf.targetLoad(&sym.name),
+            },
+        };
+        key.* = .{
+            .rank = if (symbol.node.unwrap()) |ni| switch (elf.getNode(ni)) {
+                .nav, .uav, .lazy_code, .lazy_const_data => .zav,
+                else => .fixed,
+            } else .fixed,
+            .name = std.mem.sliceTo(old_strtab[name..], 0),
+            .value = value,
+            .size = size,
+            .index = @intCast(index),
+        };
+    }
+    const first_global: u32 = switch (elf.shdrPtr(.symtab)) {
+        inline else => |shdr| elf.targetLoad(&shdr.info),
+    };
+    for (elf.globals.items) |global| {
+        const index = @backingInt(global.symtab_index);
+        keys[index].rank = if (index < first_global) .demoted else .global;
+    }
+    std.mem.sort(Key, keys, {}, Key.lessThan);
+    assert(keys[0].index == 0); // the null symbol
+    if (first_global > 0) assert(keys[first_global - 1].rank != .global);
+
+    // `.strtab` holds each name once, so the new one fits in the old one.
+    var new_names: std.array_hash_map.String(u32) = .empty;
+    try new_names.ensureTotalCapacity(arena, keys.len);
+    @memset(strtab, 0);
+    var strtab_end: usize = 1; // offset 0 is the empty string
+    switch (elf.shdrPtr(.symtab)) {
+        inline else => |shdr, class| {
+            const Sym = class.ElfN().Sym;
+            const syms: []Sym = @ptrCast(@alignCast(
+                Section.Index.symtab.node(elf).slice(&elf.mf)[0..@intCast(elf.targetLoad(&shdr.size))],
+            ));
+            assert(syms.len == keys.len);
+            const old_syms = try arena.dupe(Sym, syms);
+            for (syms, keys) |*sym, key| {
+                sym.* = old_syms[key.index];
+                if (key.name.len == 0) {
+                    elf.targetStore(&sym.name, 0);
+                    continue;
+                }
+                const name_gop = new_names.getOrPutAssumeCapacity(key.name);
+                if (!name_gop.found_existing) {
+                    name_gop.value_ptr.* = @intCast(strtab_end);
+                    @memcpy(strtab[strtab_end..][0..key.name.len], key.name);
+                    strtab_end += key.name.len + 1;
+                }
+                elf.targetStore(&sym.name, name_gop.value_ptr.*);
+            }
+        },
+    }
+    assert(strtab_end <= strtab.len);
+    Section.Index.strtab.setSize(elf, strtab_end);
+
+    if (elf.shndx.symtab_shndx != .UNDEF) {
+        const shndxs: []u32 = @ptrCast(@alignCast(
+            elf.shndx.symtab_shndx.node(elf).slice(&elf.mf)[0 .. @sizeOf(u32) * keys.len],
+        ));
+        const old_shndxs = try arena.dupe(u32, shndxs);
+        for (shndxs, keys) |*shndx, key| shndx.* = old_shndxs[key.index];
     }
 }
 
