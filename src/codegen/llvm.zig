@@ -83,9 +83,17 @@ pub fn codeModel(model: std.lang.CodeModel, target: *const std.Target) CodeModel
     };
 }
 
+/// One LLVM module. `Zcu.LlvmParts` describes how the ZCU is spread over several of them
+/// (`-fllvm-parts`, issue #9), and guards each with a mutex.
 pub const Object = struct {
     gpa: Allocator,
     builder: Builder,
+
+    /// The index of this object in `zcu.llvm_parts`.
+    part: u32,
+    /// The thread that holds this object. Set whenever the object is taken. Used only to compute
+    /// content identities, i.e. with more than one part.
+    tid: Zcu.PerThread.Id,
 
     /// This pool contains only types (and not `@as(type, undefined)`). It has two purposes:
     ///
@@ -156,7 +164,7 @@ pub const Object = struct {
 
     const TypeMap = std.AutoHashMapUnmanaged(InternPool.Index, Builder.Type);
 
-    pub fn create(arena: Allocator, zcu: *Zcu) !Ptr {
+    pub fn create(arena: Allocator, zcu: *Zcu, part: u32) !Ptr {
         const comp = zcu.comp;
         const gpa = comp.gpa;
         const target = zcu.getTarget();
@@ -223,6 +231,8 @@ pub const Object = struct {
         obj.* = .{
             .gpa = gpa,
             .builder = builder,
+            .part = part,
+            .tid = .main,
             .type_pool = .empty,
             .lazy_abi_aligns = .empty,
             .debug_compile_unit = debug_compile_unit,
@@ -265,6 +275,151 @@ pub const Object = struct {
         o.* = undefined;
     }
 
+    /// Whether other modules may refer to what this one defines. Everything that depends on it
+    /// keeps the behaviour of a single module when this is `false`.
+    fn isShared(o: *const Object) bool {
+        return o.zcu.llvm_parts.len > 1;
+    }
+
+    /// The content identity of a value or type, or 0 if there is only one part, which owns everything.
+    fn identity(o: *const Object, val: InternPool.Index) Allocator.Error!u64 {
+        if (!o.isShared()) return 0;
+        return Zcu.Identity.ofValue(.{ .zcu = o.zcu, .tid = o.tid }, val);
+    }
+
+    /// Whether this module is the one that defines the thing with the given content identity.
+    fn owns(o: *const Object, id: u64) bool {
+        return Zcu.LlvmParts.partOf(o.zcu, id) == o.part;
+    }
+
+    /// Sets the linkage and visibility of something that is not exported from the ZCU. Hidden
+    /// symbols are only visible to the other parts: `Compilation.llvmPartCount` allows several parts
+    /// only if Zig performs the final link, and when parts are joined into one module,
+    /// `ZigLLVMLinkParts` makes these symbols internal again.
+    fn setUnexportedLinkage(o: *Object, global: Builder.Global.Index) void {
+        if (o.isShared()) {
+            global.setLinkage(.external, &o.builder);
+            global.setVisibility(.hidden, &o.builder);
+        } else {
+            global.setLinkage(if (o.builder.strip) .private else .internal, &o.builder);
+        }
+    }
+
+    /// Parts refer to each other's symbols by name, so a name must be unique in the whole ZCU. The
+    /// builder would silently number a duplicate, and references would bind to the wrong one.
+    fn assertUnusedName(o: *const Object, name: Builder.StrtabString) void {
+        if (o.builder.getGlobal(name) == null) return;
+        std.debug.panic("two declarations share the LLVM symbol '{s}'", .{name.slice(&o.builder).?});
+    }
+
+    /// Returns the global for a `Nav`, creating a placeholder the first time. `updateNav`,
+    /// `updateFunc` or (for the `Nav`s of other parts) `declareForeignNavs` populates it.
+    fn navGlobal(o: *Object, nav_id: InternPool.Nav.Index, nav: InternPool.Nav) Allocator.Error!Builder.Global.Index {
+        const ip = &o.zcu.intern_pool;
+        const gop = try o.nav_map.getOrPut(o.gpa, nav_id);
+        if (gop.found_existing) return gop.value_ptr.*;
+        errdefer assert(o.nav_map.remove(nav_id));
+
+        const fqn = nav.fqn.toSlice(ip);
+        const llvm_name = if (o.isShared()) name: {
+            // Fully qualified names are not unique: think of two structs named `S` in one function.
+            const id = try Zcu.Identity.ofNav(.{ .zcu = o.zcu, .tid = o.tid }, nav_id);
+            const name = try o.builder.strtabStringFmt("{s}${x:0>16}", .{ fqn, id });
+            // Several extern declarations can name one symbol. They are renamed or merged at flush.
+            if (nav.getExtern(ip) == null) o.assertUnusedName(name);
+            break :name name;
+        } else try o.builder.strtabString(fqn);
+        gop.value_ptr.* = try o.builder.addGlobal(llvm_name, .{
+            .type = .void, // placeholder
+            .kind = .{ .alias = .none }, // placeholder
+        });
+        return gop.value_ptr.*;
+    }
+
+    /// Turns every `Nav` that this part refers to but does not define into an LLVM declaration.
+    /// Happens at flush, when analysis can no longer change anything the declaration depends on.
+    fn declareForeignNavs(o: *Object, pt: Zcu.PerThread) link.Error!void {
+        assert(o.isShared());
+        const ip = &o.zcu.intern_pool;
+
+        const Placeholder = struct {
+            nav: InternPool.Nav.Index,
+            global: Builder.Global.Index,
+            fn lessThan(b: *const Builder, lhs: @This(), rhs: @This()) bool {
+                return std.mem.lessThan(u8, lhs.global.name(b).slice(b).?, rhs.global.name(b).slice(b).?);
+            }
+        };
+        var navs: std.ArrayList(Placeholder) = .empty;
+        defer navs.deinit(o.gpa);
+        var it = o.nav_map.iterator();
+        while (it.next()) |entry| switch (entry.value_ptr.ptrConst(&o.builder).kind) {
+            .alias => |alias| if (alias == .none) {
+                try navs.append(o.gpa, .{ .nav = entry.key_ptr.*, .global = entry.value_ptr.* });
+            },
+            .variable, .function, .replaced => {},
+        };
+        // If several extern declarations name one symbol, the first wins. The names of the
+        // placeholders contain only content identities, so this order is the same on every run.
+        std.mem.sort(Placeholder, navs.items, @as(*const Builder, &o.builder), Placeholder.lessThan);
+
+        for (navs.items) |item| {
+            if (ip.getNav(item.nav).getExtern(ip) != null) {
+                try o.lowerNav(pt, item.nav);
+            } else {
+                try o.declareNav(pt, item.nav, item.global);
+            }
+        }
+        try o.flushTypePool(pt);
+    }
+
+    /// Declares a `Nav` that another part defines, with the properties `updateFunc` and `lowerNav`
+    /// give the definition.
+    fn declareNav(
+        o: *Object,
+        pt: Zcu.PerThread,
+        nav_id: InternPool.Nav.Index,
+        llvm_global: Builder.Global.Index,
+    ) Allocator.Error!void {
+        const zcu = o.zcu;
+        const ip = &zcu.intern_pool;
+        const nav = ip.getNav(nav_id);
+        const resolved = nav.resolved.?;
+        const nav_ty: Type = .fromInterned(resolved.type);
+        const mod = zcu.fileByIndex(zcu.navFileScopeIndex(nav_id)).mod.?;
+
+        llvm_global.ptr(&o.builder).type = try o.lowerType(nav_ty, .in_memory);
+        llvm_global.ptr(&o.builder).addr_space = toLlvmAddressSpace(resolved.@"addrspace", zcu.getTarget());
+        o.setUnexportedLinkage(llvm_global);
+        llvm_global.setUnnamedAddr(.unnamed_addr, &o.builder);
+        const llvm_section: Builder.String = if (resolved.@"linksection".toSlice(ip)) |section|
+            try o.builder.string(section)
+        else
+            .none;
+
+        if (nav_ty.zigTypeTag(zcu) == .@"fn") {
+            const fn_info = zcu.typeToFunc(nav_ty).?;
+            const llvm_function = try llvm_global.toNewFunction(&o.builder);
+            llvm_function.setAlignment(resolved.@"align".toLlvm(), &o.builder);
+            llvm_function.setSection(llvm_section, &o.builder);
+            var attributes: Builder.FunctionAttributes.Wip = .{};
+            defer attributes.deinit(&o.builder);
+            try o.addCommonFnAttributes(&attributes, mod, mod.omit_frame_pointer or fn_info.cc == .naked);
+            try o.addCallingConventionFnAttributes(pt, llvm_function, &attributes, null, .fromIntern(fn_info, ip));
+            llvm_function.setAttributes(try attributes.finish(&o.builder), &o.builder);
+        } else {
+            const llvm_variable = try llvm_global.toNewVariable(&o.builder);
+            llvm_variable.setAlignment(switch (resolved.@"align") {
+                .none => nav_ty.abiAlignment(zcu).toLlvm(),
+                else => |a| a.toLlvm(),
+            }, &o.builder);
+            llvm_variable.setSection(llvm_section, &o.builder);
+            llvm_variable.setMutability(if (resolved.@"const") .constant else .global, &o.builder);
+            if (resolved.@"threadlocal" and !mod.single_threaded) {
+                llvm_variable.setThreadLocal(.generaldynamic, &o.builder);
+            }
+        }
+    }
+
     fn genErrorNameTable(o: *Object) Allocator.Error!void {
         // If o.error_name_table is null, then it was not referenced by any instructions.
         if (o.error_name_table == .none) return;
@@ -273,6 +428,16 @@ pub const Object = struct {
         const ip = &zcu.intern_pool;
 
         const error_name_list = ip.global_error_set.getNamesFromMainThread();
+
+        if (o.part != 0) {
+            // Part 0 defines the table; see `Zcu.LlvmParts.finish`.
+            o.error_name_table.ptrConst(&o.builder).global.ptr(&o.builder).type = try o.builder.arrayType(
+                1 + error_name_list.len,
+                try o.lowerType(.slice_const_u8_sentinel_0, .in_memory),
+            );
+            return;
+        }
+
         const llvm_errors = try zcu.gpa.alloc(Builder.Constant, 1 + error_name_list.len);
         defer zcu.gpa.free(llvm_errors);
 
@@ -307,6 +472,9 @@ pub const Object = struct {
     }
 
     fn genModuleLevelAssembly(object: *Object) Allocator.Error!void {
+        // Assembly blocks can depend on each other, so they stay in one module. If there are any,
+        // `Compilation.flush` also joins the parts, because they can depend on symbols too.
+        if (object.part != 0) return;
         const b = &object.builder;
         const gpa = b.gpa;
         b.module_asm.clearRetainingCapacity();
@@ -325,6 +493,9 @@ pub const Object = struct {
         bc_out_path: ?std.Build.Cache.Path,
         want_bitcode: bool,
     };
+    /// With more than one part, `Zcu.LlvmParts.finish` must have been called. Different parts may then
+    /// be flushed at the same time.
+    ///
     /// Returns `&.{}` if `options.want_bitcode` is `false`. Otherwise, the returned bitcode slice
     /// is owned by the caller and is allocated using `o.zcu.comp.gpa`.
     pub fn flush(o: *Object, pt: Zcu.PerThread, options: FlushOptions) link.Error![]const u32 {
@@ -335,7 +506,10 @@ pub const Object = struct {
         const diags = &comp.link_diags;
         const target = &comp.root_mod.resolved_target.result;
 
+        o.tid = pt.tid;
         {
+            if (o.isShared()) try o.declareForeignNavs(pt);
+
             if (o.errors_len_variable != .none) {
                 const errors_len = zcu.intern_pool.global_error_set.getNamesFromMainThread().len;
                 const init_val = try o.builder.intConst(try o.errorIntType(.in_memory), errors_len);
@@ -549,17 +723,7 @@ pub const Object = struct {
         const fn_info = zcu.typeToFunc(fn_ty).?;
         const target = &owner_mod.resolved_target.result;
 
-        const gop = try o.nav_map.getOrPut(gpa, func.owner_nav);
-        if (!gop.found_existing) {
-            errdefer assert(o.nav_map.remove(func.owner_nav));
-            // First time lowering this NAV! Create a fresh global.
-            const llvm_name = try o.builder.strtabString(nav.fqn.toSlice(ip));
-            gop.value_ptr.* = try o.builder.addGlobal(llvm_name, .{
-                .type = .void, // placeholder; populated below
-                .kind = .{ .alias = .none }, // placeholder; populated below
-            });
-        }
-        const llvm_global = gop.value_ptr.*;
+        const llvm_global = try o.navGlobal(func.owner_nav, nav);
 
         const llvm_function: Builder.Function.Index = switch (llvm_global.ptrConst(&o.builder).kind) {
             .function => |function| function, // re-use existing `Builder.Function`
@@ -569,8 +733,8 @@ pub const Object = struct {
             const global = llvm_function.ptrConst(&o.builder).global.ptr(&o.builder);
             global.type = try o.lowerType(fn_ty, .in_memory);
             global.addr_space = toLlvmAddressSpace(nav.resolved.?.@"addrspace", target);
-            global.linkage = if (o.builder.strip) .private else .internal;
-            global.visibility = .default;
+            global.linkage = if (o.isShared()) .external else if (o.builder.strip) .private else .internal;
+            global.visibility = if (o.isShared()) .hidden else .default;
             global.dll_storage_class = .default;
             global.unnamed_addr = .unnamed_addr;
         }
@@ -813,11 +977,19 @@ pub const Object = struct {
         try o.flushTypePool(pt);
     }
 
-    pub fn updateNav(o: *Object, pt: Zcu.PerThread, nav_id: InternPool.Nav.Index) !void {
+    pub fn updateNav(o: *Object, pt: Zcu.PerThread, nav_id: InternPool.Nav.Index) Allocator.Error!void {
+        if (o.isShared()) {
+            // Every part that mentions an extern declaration has its own; see `declareForeignNavs`.
+            const ip = &o.zcu.intern_pool;
+            if (ip.getNav(nav_id).getExtern(ip) != null) return;
+        }
+        return o.lowerNav(pt, nav_id);
+    }
+
+    fn lowerNav(o: *Object, pt: Zcu.PerThread, nav_id: InternPool.Nav.Index) Allocator.Error!void {
         const zcu = o.zcu;
         const ip = &zcu.intern_pool;
         const comp = zcu.comp;
-        const gpa = comp.gpa;
         const arch = comp.root_mod.resolved_target.result.cpu.arch;
 
         const nav = ip.getNav(nav_id);
@@ -858,17 +1030,7 @@ pub const Object = struct {
             return;
         };
 
-        const gop = try o.nav_map.getOrPut(gpa, nav_id);
-        if (!gop.found_existing) {
-            errdefer assert(o.nav_map.remove(nav_id));
-            // First time lowering this NAV! Create a fresh global.
-            const llvm_name = try o.builder.strtabString(nav.fqn.toSlice(ip));
-            gop.value_ptr.* = try o.builder.addGlobal(llvm_name, .{
-                .type = .void, // placeholder; populated below
-                .kind = .{ .alias = .none }, // placeholder; populated below
-            });
-        }
-        const llvm_global = gop.value_ptr.*;
+        const llvm_global = try o.navGlobal(nav_id, nav);
 
         llvm_global.ptr(&o.builder).type = llvm_ty;
         llvm_global.ptr(&o.builder).addr_space = toLlvmAddressSpace(resolved.@"addrspace", zcu.getTarget());
@@ -904,8 +1066,8 @@ pub const Object = struct {
             };
             llvm_global.ptr(&o.builder).visibility = .fromSymbolVisibility(@"extern".visibility);
         } else {
-            llvm_global.ptr(&o.builder).linkage = if (o.builder.strip) .private else .internal;
-            llvm_global.ptr(&o.builder).visibility = .default;
+            llvm_global.ptr(&o.builder).linkage = if (o.isShared()) .external else if (o.builder.strip) .private else .internal;
+            llvm_global.ptr(&o.builder).visibility = if (o.isShared()) .hidden else .default;
             llvm_global.ptr(&o.builder).dll_storage_class = .default;
             llvm_global.ptr(&o.builder).unnamed_addr = .unnamed_addr;
         }
@@ -963,7 +1125,10 @@ pub const Object = struct {
                         zcu.navSrcLine(nav_id) + 1,
                         try o.getDebugType(pt, nav_ty),
                         llvm_variable,
-                        .{ .local = llvm_global.ptrConst(&o.builder).linkage == .internal },
+                        .{ .local = if (o.isShared())
+                            opt_extern == null
+                        else
+                            llvm_global.ptrConst(&o.builder).linkage == .internal },
                     ),
                     try o.builder.debugExpression(&.{}),
                 );
@@ -1125,6 +1290,11 @@ pub const Object = struct {
     }
 
     pub fn updateContainerType(o: *Object, pt: Zcu.PerThread, ty: InternPool.Index, success: bool) link.Error!void {
+        // With more than one part, this call can arrive after functions that use the type were lowered.
+        // That is fine: it was complete by then, and it never changes because such builds are not
+        // incremental. Only `type_pool` needs to be told.
+        if (o.isShared()) return o.type_pool.updateContainerType(pt, .{ .llvm = o }, ty, success);
+
         _ = o.type_map.remove(ty);
         try o.type_pool.updateContainerType(pt, .{ .llvm = o }, ty, success);
         if (o.named_enum_map.get(ty)) |llvm_function| {
@@ -3775,18 +3945,42 @@ pub const Object = struct {
             const llvm_old_align = llvm_variable.getAlignment(&o.builder);
             const llvm_new_align = llvm_old_align.max(@"align");
             llvm_variable.setAlignment(llvm_new_align, &o.builder);
+            if (llvm_new_align != llvm_old_align) {
+                const id = try o.identity(uav_val);
+                if (!o.owns(id)) try Zcu.LlvmParts.requestDefinition(zcu, id, .{ .uav = .{
+                    .val = uav_val,
+                    .@"addrspace" = @"addrspace",
+                    .@"align" = llvm_new_align,
+                } });
+            }
             return llvm_variable.ptrConst(&o.builder).global.toConst();
         }
         errdefer assert(o.uav_map.remove(.{ .val = uav_val, .@"addrspace" = @"addrspace" }));
 
-        const llvm_name = try o.builder.strtabStringFmt("__anon_{d}", .{@backingInt(uav_val)});
+        const id = try o.identity(uav_val);
+        const llvm_name = if (!o.isShared())
+            try o.builder.strtabStringFmt("__anon_{d}", .{@backingInt(uav_val)})
+        else if (@"addrspace" == .generic)
+            try o.builder.strtabStringFmt("__anon_{x:0>16}", .{id})
+        else
+            try o.builder.strtabStringFmt("__anon_{x:0>16}_{t}", .{ id, @"addrspace" });
+        if (o.isShared()) o.assertUnusedName(llvm_name);
         const llvm_variable = try o.builder.addVariable(llvm_name, .void, llvm_addrspace);
         gop.value_ptr.* = llvm_variable;
-        try llvm_variable.setInitializer(try o.lowerValue(uav_val, .in_memory), &o.builder);
+        if (o.owns(id)) {
+            try llvm_variable.setInitializer(try o.lowerValue(uav_val, .in_memory), &o.builder);
+        } else {
+            llvm_variable.ptrConst(&o.builder).global.ptr(&o.builder).type = try o.lowerType(uav_ty, .in_memory);
+            try Zcu.LlvmParts.requestDefinition(zcu, id, .{ .uav = .{
+                .val = uav_val,
+                .@"addrspace" = @"addrspace",
+                .@"align" = @"align",
+            } });
+        }
         llvm_variable.setMutability(.constant, &o.builder);
         llvm_variable.setAlignment(@"align", &o.builder);
         const llvm_global = llvm_variable.ptrConst(&o.builder).global;
-        llvm_global.setLinkage(if (o.builder.strip) .private else .internal, &o.builder);
+        o.setUnexportedLinkage(llvm_global);
         llvm_global.setUnnamedAddr(.unnamed_addr, &o.builder);
         return llvm_global.toConst();
     }
@@ -3794,7 +3988,6 @@ pub const Object = struct {
     pub fn lowerNavRef(o: *Object, nav_id: InternPool.Nav.Index) Allocator.Error!Builder.Constant {
         const zcu = o.zcu;
         const ip = &zcu.intern_pool;
-        const gpa = zcu.comp.gpa;
         const target = &zcu.comp.root_mod.resolved_target.result;
 
         const nav = ip.getNav(nav_id);
@@ -3818,18 +4011,9 @@ pub const Object = struct {
             return o.lowerUavRef(nav.resolved.?.value, nav_align.toLlvm(), nav.resolved.?.@"addrspace");
         }
 
-        const gop = try o.nav_map.getOrPut(gpa, nav_id);
-        if (!gop.found_existing) {
-            errdefer assert(o.nav_map.remove(nav_id));
-            // The NAV hasn't been lowered yet, so generate a placeholder global whose details will
-            // be filled in later.
-            const llvm_name = try o.builder.strtabString(nav.fqn.toSlice(ip));
-            gop.value_ptr.* = try o.builder.addGlobal(llvm_name, .{
-                .type = .void, // placeholder; populated by `updateNav`/`updateFunc`
-                .kind = .{ .alias = .none }, // placeholder; populated by `updateNav`/`updateFunc`
-            });
-        }
-        const llvm_global = gop.value_ptr.*;
+        // If the NAV hasn't been lowered yet, this generates a placeholder global whose details will
+        // be filled in later.
+        const llvm_global = try o.navGlobal(nav_id, nav);
 
         // We need to make sure the global's address space is up to date, because that affects the
         // type of a pointer to this global. But everything else about the global will be populated
@@ -3918,7 +4102,7 @@ pub const Object = struct {
             &o.builder,
         );
         const llvm_global = llvm_variable.ptrConst(&o.builder).global;
-        llvm_global.setLinkage(.private, &o.builder);
+        if (o.isShared()) o.setUnexportedLinkage(llvm_global) else llvm_global.setLinkage(.private, &o.builder);
         llvm_global.setUnnamedAddr(.unnamed_addr, &o.builder);
 
         o.error_name_table = llvm_variable;
@@ -3941,9 +4125,19 @@ pub const Object = struct {
         return o.errors_len_variable;
     }
 
+    /// The name of a function that the compiler generates for an enum type.
+    fn enumFunctionName(o: *Object, prefix: []const u8, enum_ty: Type) Allocator.Error!Builder.StrtabString {
+        const ip = &o.zcu.intern_pool;
+        const fqn = enum_ty.containerTypeName(ip).fqn;
+        if (!o.isShared()) return o.builder.strtabStringFmt("{s}_{f}", .{ prefix, fqn.fmt(ip) });
+        const id = try o.identity(enum_ty.toIntern());
+        const name = try o.builder.strtabStringFmt("{s}_{f}${x:0>16}", .{ prefix, fqn.fmt(ip), id });
+        o.assertUnusedName(name);
+        return name;
+    }
+
     pub fn getEnumTagNameFunction(o: *Object, enum_ty: Type) Allocator.Error!Builder.Function.Index {
         const zcu = o.zcu;
-        const ip = &zcu.intern_pool;
 
         const gop = try o.enum_tag_name_map.getOrPut(o.gpa, enum_ty.toIntern());
         if (gop.found_existing) return gop.value_ptr.*;
@@ -3952,7 +4146,7 @@ pub const Object = struct {
             // Dummy function type; `updateEnumTagNameFunction` will replace it with the correct type.
             // TODO: change the builder API so we don't need to do this.
             try o.builder.fnType(.void, &.{}, .normal),
-            try o.builder.strtabStringFmt("__zig_tag_name_{f}", .{enum_ty.containerTypeName(ip).fqn.fmt(ip)}),
+            try o.enumFunctionName("__zig_tag_name", enum_ty),
             toLlvmAddressSpace(.generic, zcu.getTarget()),
         );
         gop.value_ptr.* = llvm_function;
@@ -3979,9 +4173,12 @@ pub const Object = struct {
         defer attributes.deinit(&o.builder);
         try o.addCommonFnAttributes(&attributes, zcu.root_mod, zcu.root_mod.omit_frame_pointer);
 
-        llvm_function.setLinkage(if (o.builder.strip) .private else .internal, &o.builder);
+        o.setUnexportedLinkage(llvm_function.ptrConst(&o.builder).global);
         llvm_function.setCallConv(.fastcc, &o.builder);
         llvm_function.setAttributes(try attributes.finish(&o.builder), &o.builder);
+
+        const id = try o.identity(enum_ty.toIntern());
+        if (!o.owns(id)) return Zcu.LlvmParts.requestDefinition(zcu, id, .{ .enum_tag_name = enum_ty.toIntern() });
 
         var wip = try Builder.WipFunction.init(&o.builder, .{
             .function = llvm_function,
@@ -4040,7 +4237,6 @@ pub const Object = struct {
 
     pub fn getIsNamedEnumValueFunction(o: *Object, enum_ty: Type) Allocator.Error!Builder.Function.Index {
         const zcu = o.zcu;
-        const ip = &zcu.intern_pool;
 
         const gop = try o.named_enum_map.getOrPut(o.gpa, enum_ty.toIntern());
         if (gop.found_existing) return gop.value_ptr.*;
@@ -4049,7 +4245,7 @@ pub const Object = struct {
             // Dummy function type; `updateIsNamedEnumValue` will replace it with the correct type.
             // TODO: change the builder API so we don't need to do this.
             try o.builder.fnType(.void, &.{}, .normal),
-            try o.builder.strtabStringFmt("__zig_is_named_enum_value_{f}", .{enum_ty.containerTypeName(ip).fqn.fmt(ip)}),
+            try o.enumFunctionName("__zig_is_named_enum_value", enum_ty),
             toLlvmAddressSpace(.generic, zcu.getTarget()),
         );
         gop.value_ptr.* = llvm_function;
@@ -4073,9 +4269,12 @@ pub const Object = struct {
         defer attributes.deinit(&o.builder);
         try o.addCommonFnAttributes(&attributes, zcu.root_mod, zcu.root_mod.omit_frame_pointer);
 
-        llvm_function.setLinkage(if (o.builder.strip) .private else .internal, &o.builder);
+        o.setUnexportedLinkage(llvm_function.ptrConst(&o.builder).global);
         llvm_function.setCallConv(.fastcc, &o.builder);
         llvm_function.setAttributes(try attributes.finish(&o.builder), &o.builder);
+
+        const id = try o.identity(enum_ty.toIntern());
+        if (!o.owns(id)) return Zcu.LlvmParts.requestDefinition(zcu, id, .{ .is_named_enum_value = enum_ty.toIntern() });
 
         var wip: Builder.WipFunction = try .init(&o.builder, .{
             .function = llvm_function,

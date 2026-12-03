@@ -40,12 +40,12 @@ const Alignment = InternPool.Alignment;
 const AnalUnit = InternPool.AnalUnit;
 const BuiltinFn = std.zig.BuiltinFn;
 const codegen = @import("codegen.zig");
-const LlvmObject = @import("codegen/llvm.zig").Object;
 const debugLogScopeEnabled = @import("main.zig").debugLogScopeEnabled;
 const dev = @import("dev.zig");
 const Zoir = std.zig.Zoir;
 pub const SemaParallel = @import("Zcu/SemaParallel.zig");
 pub const Identity = @import("Zcu/Identity.zig");
+pub const LlvmParts = @import("Zcu/LlvmParts.zig");
 const ZonGen = std.zig.ZonGen;
 
 comptime {
@@ -63,12 +63,13 @@ comptime {
 /// General-purpose allocator. Used for both temporary and long-term storage.
 gpa: Allocator,
 comp: *Compilation,
-/// If the ZCU is emitting an LLVM object (i.e. we are using the LLVM backend), then this is the
-/// `LlvmObject` we are emitting to.
-llvm_object: ?LlvmObject.Ptr,
+/// If the ZCU is emitting LLVM IR (i.e. we are using the LLVM backend), these are the modules we are
+/// emitting to: one, unless `Compilation.llvmPartCount` says otherwise. Empty with other backends.
+/// Except on incremental updates, also empty once the modules have been passed to LLVM.
+llvm_parts: []LlvmParts.Part,
 /// The basename of the object file which will be emitted by LLVM for the ZCU. Once it is emitted,
 /// this object file is passed to the active linker implementation as an ordinary link input.
-/// Not part of `llvm_object` because that may have been destroyed by the time the linker runs.
+/// Not part of `llvm_parts` because that may have been destroyed by the time the linker runs.
 ///
 /// For the full path, use `Compilation.resolveEmitPath` with `kind == .temp`.
 llvm_object_basename: ?[]const u8,
@@ -3006,7 +3007,7 @@ pub fn reset(zcu: *Zcu, arena: Allocator) Allocator.Error!void {
         try active.pt.populateModuleRootTable();
     }
 
-    assert(zcu.llvm_object == null);
+    assert(zcu.llvm_parts.len == 0);
     if (comp.config.use_llvm and
         (comp.emit_bin != null or
             comp.emit_asm != null or
@@ -3018,7 +3019,7 @@ pub fn reset(zcu: *Zcu, arena: Allocator) Allocator.Error!void {
     {
         dev.check(.llvm_backend);
         const llvm_arena = if (comp.config.incremental) comp.arena else arena;
-        zcu.llvm_object = try .create(llvm_arena, zcu);
+        try LlvmParts.init(llvm_arena, zcu, comp.llvmPartCount());
 
         const target = zcu.getTarget();
         if (comp.emit_bin != null) switch (target.ofmt) {
@@ -3040,7 +3041,7 @@ pub fn deinit(zcu: *Zcu) void {
     const io = comp.io;
     const gpa = zcu.gpa;
     {
-        if (zcu.llvm_object) |llvm_object| llvm_object.deinit();
+        LlvmParts.deinit(zcu);
 
         zcu.global_zir_cache.handle.close(io);
         zcu.local_zir_cache.handle.close(io);
@@ -4253,6 +4254,9 @@ pub const Feature = enum {
 };
 
 pub fn backendSupportsFeature(zcu: *const Zcu, comptime feature: Feature) bool {
+    // With several LLVM parts (issue #9), functions of different parts are lowered in parallel, so
+    // LLVM is threaded like every other backend.
+    if (feature == .separate_thread and zcu.comp.llvmPartCount() > 1) return true;
     const backend = std.zig.compilerBackend(&zcu.root_mod.resolved_target.result, zcu.comp.config.use_llvm);
     return target_util.backendSupportsFeature(backend, feature);
 }

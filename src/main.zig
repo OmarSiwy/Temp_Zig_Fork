@@ -542,8 +542,9 @@ const compile_usage =
     \\  --sema-threads=<N>        Analyze on up to N threads (default 1). Results can differ
     \\                            from one thread only as listed in doc/parallel-sema.md
     \\  -fincremental             Enable incremental compilation
-    \\  -fllvm-parts=<N>          With LLVM, optimize the whole module once, then generate
-    \\                            machine code in N parts in parallel (exe and dynamic lib only)
+    \\  -fllvm-parts=<N>          With LLVM, build N modules in parallel, and generate machine
+    \\                            code in parallel. Release modes still optimize the program as
+    \\                            one module (exe and dynamic lib only)
     \\  -fllvm-split=codegen      Where -fllvm-parts splits: after optimization (default)
     \\  -freproducible            With --sema-threads above 1, sort output so that every run
     \\                            writes the same bytes (default where supported)
@@ -4677,7 +4678,7 @@ fn serveUpdateResults(s: *Server, comp: *Compilation) !void {
             .files_len = @intCast(files.count()),
             .decls_len = decls_len,
             .flags = .{
-                .use_llvm = comp.zcu != null and comp.zcu.?.llvm_object != null,
+                .use_llvm = comp.zcu != null and comp.zcu.?.llvm_parts.len != 0,
             },
         };
 
