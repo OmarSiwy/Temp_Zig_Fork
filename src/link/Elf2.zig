@@ -12613,6 +12613,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     // Symbol and section indices in memory no longer match the file after this, so it must come
     // last.
     if (reproducible) {
+        if (elf.reproducibleDynamic()) try elf.sortDynamic(arena);
         try elf.sortSymtab(arena);
         try elf.sortShdrs(arena);
     }
@@ -13145,6 +13146,100 @@ fn sortGot(elf: *Elf, arena: std.mem.Allocator, zcu: *Zcu) Error!void {
     elf.got.deinit(gpa);
     elf.got = sorted;
     for (0..elf.got.count()) |got_index| elf.updateGotEntry(got_index);
+}
+
+/// Takes what is left of arrival order out of the bytes of dynamic linking, after the last `idle`:
+/// * The entries of `.rela.dyn`: `R_*_RELATIVE` first, then by address. `rebuildDynamic` added them
+///   in the order of `elf.relocs`.
+/// * The place of each dynamic relocation: zero. The dynamic linker writes it from the addend, but a
+///   relocation that was applied while it had no entry has left a value there.
+/// * The entries of `.got.plt`: the address of their `.plt` entry. They kept the address from when
+///   the entry was made, since nothing writes them again when `.plt` moves.
+///
+/// `.rela.plt` needs nothing: its order is the PLT's, which `rebuildDynamic` made in name order.
+///
+/// Like `sortSymtab`, this edits the finished bytes. `Reloc.rela_index`, the values of `elf.got`
+/// and `copied_globals` are stale afterwards.
+fn sortDynamic(elf: *Elf, arena: std.mem.Allocator) Error!void {
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    for (elf.relocs.items) |*reloc| {
+        if (reloc.bits.deleted or reloc.rela_index == .none) continue;
+        // `updateDynamicReloc` gives an entry only to a relocation that writes one whole word.
+        assert(reloc.bits.type.target != .special);
+        const dest_slice = reloc.node.slice(&elf.mf)[@intCast(reloc.offset)..];
+        reloc.bits.type.action.simple.write(0, dest_slice, elf.targetEndian()) catch unreachable;
+    }
+
+    switch (elf.ehdrMachine()) {
+        // SPARC has no `.got.plt`. LoongArch has the same stale entries, but its `ensurePltEntry`
+        // does not get past its first assertion, and the others panic there.
+        .AARCH64, .LOONGARCH, .PPC64, .RISCV, .SPARCV9 => {},
+        .X86_64 => {
+            const plt_addr = elf.shndx.plt.vaddr(elf);
+            const got_plt_slice = elf.shndx.got_plt.node(elf).slice(&elf.mf);
+            switch (elf.identClass()) {
+                .NONE, _ => unreachable,
+                inline else => |class| {
+                    const Addr = class.ElfN().Addr;
+                    // As `ensurePltEntry` writes them: three reserved words, one 16-byte header.
+                    for (0..elf.plt.count()) |plt_index| std.mem.writeInt(
+                        Addr,
+                        got_plt_slice[@sizeOf(Addr) * (3 + plt_index) ..][0..@sizeOf(Addr)],
+                        @intCast(plt_addr + 16 * (1 + plt_index)),
+                        elf.targetEndian(),
+                    );
+                },
+            }
+        },
+    }
+
+    const Key = struct {
+        offset: u64,
+        addend: i64,
+        sym: u32,
+        type: u32,
+        index: u32,
+        /// `R_*_RELATIVE`, then the others, then free entries.
+        rank: u8,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            if (a.rank != b.rank) return a.rank < b.rank;
+            if (a.offset != b.offset) return a.offset < b.offset;
+            if (a.sym != b.sym) return a.sym < b.sym;
+            if (a.type != b.type) return a.type < b.type;
+            return a.addend < b.addend;
+        }
+    };
+    const relative_type = MachineRelocType.relative(elf).unwrap(elf);
+    const none_type = MachineRelocType.none(elf).unwrap(elf);
+    switch (elf.shdrPtr(elf.shndx.rela_dyn)) {
+        inline else => |shdr, class| {
+            const Rela = class.ElfN().Rela;
+            const relas: []Rela = @ptrCast(@alignCast(
+                elf.shndx.rela_dyn.node(elf).slice(&elf.mf)[0..@intCast(elf.targetLoad(&shdr.size))],
+            ));
+            const keys = try arena.alloc(Key, relas.len);
+            for (keys, relas, 0..) |*key, *rela, index| {
+                const info = elf.targetLoad(&rela.info);
+                // A free entry holds its place in the free list, which follows arrival order.
+                // `rebuildDynamic` leaves none, so this is for a link that did without it.
+                if (info.type == none_type) @memset(std.mem.asBytes(rela), 0);
+                key.* = .{
+                    .offset = elf.targetLoad(&rela.offset),
+                    .addend = elf.targetLoad(&rela.addend),
+                    .sym = info.sym,
+                    .type = info.type,
+                    .index = @intCast(index),
+                    .rank = if (info.type == relative_type) 0 else if (info.type == none_type) 2 else 1,
+                };
+            }
+            std.mem.sort(Key, keys, {}, Key.lessThan);
+            const old_relas = try arena.dupe(Rela, relas);
+            for (relas, keys) |*rela, key| rela.* = old_relas[key.index];
+        },
+    }
 }
 
 /// Puts `.symtab` into a fixed order and rebuilds `.strtab` in that order.
