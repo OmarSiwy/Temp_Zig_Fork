@@ -143,6 +143,43 @@ pub fn addCases(ctx: *LinkContext) void {
         run.expectStdErrEqual("number: 1234\n");
     }
 
+    if (ctx.includeTest("tls_global_dynamic")) |case| case: {
+        if (!ctx.link_libc) break :case;
+
+        // Each variable is reached through a pair of GOT entries: the module and the offset of the
+        // variable in the module's TLS block. `b` is not at offset zero.
+        const lib = case.addLibrary(.dynamic, .{
+            .name = "lib",
+            .pic = true,
+            .c_source_bytes =
+            \\__thread int a = 11;
+            \\__thread int b = 22;
+            \\int get_a(void) { return a; }
+            \\int get_b(void) { return b; }
+            \\
+            ,
+            .c_source_flags = &.{"-ftls-model=global-dynamic"},
+        });
+
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .zig_source_bytes =
+            \\extern fn get_a() c_int;
+            \\extern fn get_b() c_int;
+            \\pub fn main() void {
+            \\    std.debug.print("a: {d}, b: {d}\n", .{ get_a(), get_b() });
+            \\}
+            \\const std = @import("std");
+            \\
+            ,
+        });
+        exe.linkage = .dynamic;
+        exe.root_module.linkLibrary(lib);
+
+        const run = case.addRunArtifact(exe);
+        run.expectStdErrEqual("a: 11, b: 22\n");
+    }
+
     if (ctx.includeTest("textrel")) |case| {
         const foo = case.addLibrary(.dynamic, .{
             .name = "foo",

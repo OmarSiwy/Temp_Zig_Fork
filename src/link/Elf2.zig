@@ -11782,7 +11782,7 @@ fn addRelocAssumeCapacityInner(
                 if (gop.found_existing) break :new .{ 0, 0 };
                 gop.value_ptr.* = .none;
                 elf.got.putAssumeCapacityNoClobber(.{ .tlsgd1 = target.symbol }, .none);
-                break :new .{ gop.index, 1 };
+                break :new .{ gop.index, 2 };
             },
         };
 
@@ -12513,6 +12513,9 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     try elf.updateSegmentLoadAddresses();
     while (try elf.idle()) {}
 
+    if (elf.ehdrType() != .REL) {
+        assert(elf.shndx.got.size(elf) == elf.got.count() * elf.targetPtrSize());
+    }
     assert(elf.input_pending_index == elf.inputs.items.len);
     assert(elf.input_section_pending_index == elf.input_sections.items.len);
     assert(elf.pending_uavs.items.len == 0);
