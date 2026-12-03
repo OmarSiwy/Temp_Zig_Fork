@@ -10,13 +10,13 @@
       version = "0.18.0-dev.parallel-sema";
 
       # Only files that can change the compiler, so that editing documentation, CI or this flake
-      # does not rebuild it. `build.zig` imports files from test/.
+      # does not rebuild it. `build.zig` imports files from test/ and reads doc/langref.
       sourceFor = pkgs:
         let fs = pkgs.lib.fileset;
         in fs.toSource {
           root = ./.;
           fileset = fs.unions [
-            ./src ./lib ./stage1 ./cmake ./test ./tools ./doc/langref.html.in
+            ./src ./lib ./stage1 ./cmake ./test ./tools ./doc/langref.html.in ./doc/langref
             ./bootstrap.c ./build.zig ./build.zig.zon ./CMakeLists.txt ./LICENSE ./README.md
           ];
         };
