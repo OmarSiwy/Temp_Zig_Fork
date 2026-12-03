@@ -210,15 +210,13 @@ Steps:
    16) on an 8+ core machine. Post it in issue #9.
 5. **Gates 2 and 3** (same machine code share; benchmarks within 1%). Only then call the
    release split "recommended" in the doc.
-6. **N IR builders** (issue step 1; the large part). `Zcu.llvm_object` becomes
-   `Zcu.llvm_parts: []LlvmPart`, routed by `Identity.ofNav(nav) % N`. Cross-part references
-   emit declarations, and definitions requested from another part go to that part's `pending`
-   list; a thread never holds two part mutexes. Every symbol that is not exported gets
-   `.external` linkage, hidden visibility and a `$<identity>` name suffix when N > 1. The
-   linkage sites are listed in the issue (`codegen/llvm.zig` :557, :572, :907, :3789, :3982,
-   :4076). For release builds, then link the N modules (`llvm::Linker`), re-internalize and
-   continue as today. After that, remove the LLVM fallback in `semaWorkerCount`
-   (`src/Zcu/PerThread.zig`, `if (zcu.llvm_object != null) return 1;`).
+6. **N IR builders**: written, **never compiled** (the machine had no room for another build). Rules
+   and locking are in the header of `src/Zcu/LlvmParts.zig`. `Object.isShared()` marks every place in
+   `src/codegen/llvm.zig` that differs from one module. Debug compiles each part to its own object
+   (`Compilation.flushLlvmParts`); the release modes and programs with module-level assembly are joined
+   first (`ZigLLVMLinkParts`). With parts above 1, LLVM has the `separate_thread` feature, which is what
+   lets `semaWorkerCount` use analysis threads. Run `test/llvm_parts/run.sh <zig>`, then the behavior
+   tests with `ZIG_LLVM_PARTS=4 ZIG_SEMA_THREADS=4`.
 7. **`-fllvm-split=thin`**: ThinLTO pre-link pipeline with summaries in `zig_llvm.cpp`; LLD
    path for ELF, COFF and Wasm; `ThinLTOCodeGenerator` for Mach-O.
 
