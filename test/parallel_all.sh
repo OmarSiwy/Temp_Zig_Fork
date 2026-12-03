@@ -42,5 +42,9 @@ run lto "$root/test/lto/run.sh" "$zig" $ref
 # The new ELF linker: the TLS fix, and reproducible output (issue #12).
 run elf_repro "$root/test/elf_repro/run.sh" "$zig"
 
+# Mach-O through the LLVM backend and the old Mach-O linker, cross-compiled: same bytes on every
+# run (issue #12). Slow: every group is three builds. The macOS runner does the native half.
+run macho_repro env MACHO_REPRO_RUNS=3 "$root/ci/macho-repro.sh" "$zig" aarch64-macos
+
 if [ "$status" -eq 0 ]; then rm -rf "$logs"; else echo "logs are in $logs" >&2; fi
 exit $status
