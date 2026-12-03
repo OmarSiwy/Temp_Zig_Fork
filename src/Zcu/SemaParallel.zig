@@ -647,9 +647,16 @@ pub fn runWorkers(pt: Zcu.PerThread, worker_count: u32, run: UnitRunner) (Alloca
     s.done = false;
     s.in_flight = 0;
     InternPool.parallel_active = true;
-    defer {
+    defer { // runs after the workers have stopped
         s.active = false;
         InternPool.parallel_active = false;
+        // The serial code after this point only knows deferred claims (`beginUnit`). For every other
+        // unit the outdated sets and the recorded failures say what to do, as with one thread.
+        s.claims.clearRetainingCapacity();
+        for (s.deferred.items) |unit| {
+            // Each deferred unit had an entry, so there is capacity.
+            s.claims.putAssumeCapacity(unit, .{ .state = .deferred, .owner = pt.tid });
+        }
     }
 
     var group: Io.Group = .init;
