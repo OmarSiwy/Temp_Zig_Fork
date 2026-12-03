@@ -248,7 +248,9 @@ Steps:
 
 Done: change 1 (`DoneBits`, lock-free finished bit with a Debug twin check), change 4 (at
 least 64 shards, `InternPool.min_shards`), and counters `done_fast`, `graph_lock_ns` and
-`side_lock_ns` in `--debug-sema-stats`.
+`side_lock_ns` in `--debug-sema-stats`. Change 5, for dependencies and references only
+(`SemaParallel.Pending`, applied in `endUnit`): written, not yet compiled or run. Still one side
+lock each: `unitFailed`, `addInlineReferenceFrame`, `resetUnit` and the mark functions.
 
 Next: on an 8+ core machine, with a ReleaseFast LLVM-built compiler, run the self-analysis
 command at N = 1, 2, 4, 8 with `--debug-sema-stats` and post the table in issue #11. Then do
@@ -262,9 +264,9 @@ wanted" check in `Zcu.ensure*AnalysisQueued` is the cheapest first fix.
 ### P9 (issue #10): remaining
 
 Done: workers on later updates (gate `parallel_update_min`), namespace scan-once
-(`SemaParallel.beginScan`/`endScan`), env vars. Not done: buffering `addDependency` per unit
-and applying it in `endUnit` (a P10-style optimization; today `addDependency` takes the side
-lock), and the five stress tests in the issue (wide invalidation, type/value pair, namespace
+(`SemaParallel.beginScan`/`endScan`), env vars, buffering `addDependency` per unit
+(`SemaParallel.Pending`, shared with P10 change 5; not yet compiled or run). Not done: the five
+stress tests in the issue (wide invalidation, type/value pair, namespace
 race, random edits). Write those as `test/incremental` cases and run them with
 `ZIG_SEMA_PARALLEL_UPDATE_MIN=1`.
 
