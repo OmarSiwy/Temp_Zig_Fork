@@ -245,6 +245,34 @@ Steps:
    make duplicate-global numbering identity-ordered (`lib/std/zig/llvm/Builder.zig:10468`).
 5. **Mach-O** (`src/link/MachO2.zig`): inventory first, as the issue says.
 
+#### E6, dynamic linking in the new ELF linker: the inventory, and why no code was written
+
+Step E6 of the plan was to sort `.dynsym`, the PLT and `.rela.dyn` the way `sortSymtab` sorts
+`.symtab`: as a last edit of finished bytes. The tables were listed first, from `src/link/Elf2.zig`.
+Lines are from the tree at the E0 commit. "Not read" means the code was seen in a search, not read.
+
+| Table | What stores an index or offset into it | Depends on history, not only on order |
+|---|---|---|
+| `.dynsym` | `Symbol.Global.dynsym_index` of the owner, of its alias, and of the unversioned alias of a versioned global (`updateGlobalDynamic`, `deleteOwnedDynsym`); the keys of `versioned_dynsym_owners`; `info.sym` of every `.rela.dyn` and `.rela.plt` entry (`relaUpdateSym`, driven by `changed_symtab_index`); `.gnu.version`, a parallel array; the buckets and chains of `.hash` | No: a deleted entry is replaced by the last one, so the count is exact |
+| `.dynstr` | `st_name` of every dynamic symbol; the keys of `elf.needed` (`DT_NEEDED`), `elf.dynamic.soname` and `elf.dynamic.rpath` (`flushDynamic`). `elf.verdef` and `elf.verneed`: not read | Probably: `deleteOwnedDynsym`, as far as it was read, removes no name |
+| `.hash` | nothing outside it | Yes: `ensureDynsymHashCapacity` doubles `nbucket` when half the symbol count exceeds it and never lowers it, so `nbucket`, and the size, follow the highest count ever reached |
+| `.gnu.version_d`, `.gnu.version_r` | not read | not read |
+| `.plt`, `.plt.sec`, `.got.plt`, `.rela.plt` | one number, `PltEntry`: the index in `elf.plt`, in `.rela.plt` (`fromRela`), and the slot of the other three (`PltEntry.targetAddr`; the loops that write the entries, around line 14750, not read) | Yes: a PLT entry that is no longer needed stays as a free `.rela.plt` entry and is reused (`ensurePltEntry`), so the count is the highest ever reached |
+| `.rela.dyn` | `Reloc.rela_index`, the values of `elf.got`, `copied_globals[...].rela_index` | Yes: a deleted entry stays inside `sh_size` as `R_*_NONE`, with the free list's next index in `r_offset` and its length in `r_addend` (`relaDeleteOne`) |
+
+Leaf nodes: `trimLeafNodes` trims declarations, FDEs, merge sections, `.symtab`, `.got` and the
+section header table. The nodes of the tables above keep the size they grew to, which should move
+everything behind them in their segment; that follows from how nodes are laid out and was not
+tested.
+
+What this means. The plan treats E6 as three permutations. Four of the rows above are not
+permutations: their sizes or contents record what was added and removed on the way, which happens
+whenever a symbol is first seen in a shared object and later defined locally. Sorting finished
+bytes cannot make those files equal. They need compaction, with every index in the first column
+rewritten in memory, inside `canonicalize`, before addresses are assigned. That is larger than the
+plan's estimate and touches code that was not read, so nothing was written, and
+`reproducibleSupported` rejects everything dynamic from this linker, a static PIE included.
+
 ### P10 (issue #11): contention
 
 Done: change 1 (`DoneBits`, lock-free finished bit with a Debug twin check), change 4 (at
