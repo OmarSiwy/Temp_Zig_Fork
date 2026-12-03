@@ -57,6 +57,33 @@ rejects() {
         bad "$label (other message: $(head -1 "$tmp/build.log"))"
     fi
 }
+# $1: label. The rest are options. Gate 4 of issue #9: `inline_sum` of `inline_main.zig`, built as a
+# dynamic library with 4 parts, must not call anything, although its helpers are in other parts.
+no_calls() {
+    label=$1
+    shift
+    if [ -z "$objdump" ]; then
+        skip "$label (objdump not found)"
+        return
+    fi
+    if ! build "$zig" build-lib "$tmp/libinline.so" -dynamic -OReleaseFast -fllvm-parts=4 "$@" \
+        "$parts/inline_main.zig"; then
+        bad "$label (does not build)"
+        return
+    fi
+    case $objdump in
+    *llvm-objdump) "$objdump" -d --disassemble-symbols=inline_sum "$tmp/libinline.so" ;;
+    *) "$objdump" -d --disassemble=inline_sum "$tmp/libinline.so" ;;
+    esac >"$tmp/sum.s" 2>&1
+    if ! grep -Eq '[[:space:]]ret' "$tmp/sum.s"; then
+        bad "$label (did not find the function)"
+    elif grep -Eq '[[:space:]](call|callq|bl|blr|jal)[[:space:]]' "$tmp/sum.s"; then
+        bad "$label"
+    else
+        ok "$label"
+    fi
+}
+has_symbol() { "$nm" "$1" | grep -q " $2\$"; }
 # Builds both test programs with 4 parts and the options given, with 1 and 4 analysis threads, in
 # Debug and ReleaseFast. Each must print what it prints without LTO and with one part.
 many_parts() {
@@ -203,6 +230,47 @@ if build "$zig" build-exe "$tmp/exe" -OReleaseFast -flto=full -fllvm-parts=4 --s
     ok "4 parts, -flto=full: analysis ran on several threads"
 else
     bad "4 parts, -flto=full: no unit was claimed, so analysis ran on one thread"
+fi
+
+no_calls "4 parts, -flto=full: calls across parts are inlined" -flto=full
+
+# 7. `-flto=thin` with several parts: each part is a thin module, so LLD imports between the Zig
+# parts and the C objects, and runs its backends in parallel, on at most `-j` threads.
+many_parts -flto=thin
+no_calls "4 parts, -flto=thin: calls across parts are inlined" -flto=thin
+if build "$zig" build-exe "$tmp/exe" -OReleaseFast -flto=thin -fllvm-parts=4 -j3 --verbose-link \
+    "$parts/inline_main.zig" && grep -q -e '--thinlto-jobs=3' "$tmp/build.log"; then
+    ok "4 parts, -flto=thin: LLD is given the job limit"
+else
+    bad "4 parts, -flto=thin: no --thinlto-jobs=3 in the linker command"
+fi
+# With one part the Zig module has no summary, so `lto_c_add` cannot be imported into its Zig
+# caller and stays a function. That control shows that the check can fail.
+if [ -z "$nm" ]; then
+    skip "4 parts, -flto=thin: a C function is inlined into Zig (nm not found)"
+elif build "$zig" build-exe "$tmp/exe" -OReleaseFast -flto=thin --gc-sections "$dir/main.zig" "$dir/add.c" &&
+    has_symbol "$tmp/exe" lto_c_add; then
+    if build "$zig" build-exe "$tmp/exe" -OReleaseFast -flto=thin -fllvm-parts=4 --gc-sections \
+        "$dir/main.zig" "$dir/add.c" && ! has_symbol "$tmp/exe" lto_c_add; then
+        ok "4 parts, -flto=thin: a C function is inlined into Zig"
+    else
+        bad "4 parts, -flto=thin: lto_c_add was not inlined into its Zig caller"
+    fi
+else
+    skip "4 parts, -flto=thin: a C function is inlined into Zig (the control has no such function)"
+fi
+if [ -n "${LTO_SKIP_CROSS:-}" ]; then
+    skip "4 parts, -flto=thin: links for x86_64-windows-gnu and wasm32-wasi (LTO_SKIP_CROSS)"
+else
+    for target in x86_64-windows-gnu wasm32-wasi; do
+        label="4 parts, -flto=thin, link for $target"
+        if build "$zig" build-exe "$tmp/cross" -target $target -OReleaseFast -flto=thin -fllvm-parts=4 \
+            "$dir/main.zig" "$dir/add.c"; then
+            ok "$label"
+        else
+            bad "$label"
+        fi
+    done
 fi
 
 exit $fail

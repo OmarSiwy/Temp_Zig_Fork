@@ -463,6 +463,11 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
                 .fast, .safe => try argv.append(gpa, "-OPT:lldlto=3"),
             }
         }
+        // LLD runs its ThinLTO backends on every core unless told otherwise. `-j` bounds them, like
+        // every other pool of this build (fork issue #9). The output does not depend on the number.
+        if (comp.config.lto == .thin) {
+            try argv.append(gpa, try arena.print("-OPT:lldltojobs={d}", .{comp.thread_limit}));
+        }
         if (comp.config.output_mode == .Exe) {
             try argv.append(gpa, try arena.print("-STACK:{d}", .{base.stack_size}));
         }
@@ -872,6 +877,10 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
                 .small => try argv.append(gpa, "--lto-O2"),
                 .fast, .safe => try argv.append(gpa, "--lto-O3"),
             }
+        }
+        // As for COFF: `-j` bounds the ThinLTO backends (fork issue #9).
+        if (comp.config.lto == .thin) {
+            try argv.append(gpa, try arena.print("--thinlto-jobs={d}", .{comp.thread_limit}));
         }
         switch (comp.root_mod.optimize_mode) {
             .debug => {},
@@ -1404,6 +1413,10 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
                 .small => try argv.append(gpa, "-O2"),
                 .fast, .safe => try argv.append(gpa, "-O3"),
             }
+        }
+        // As for COFF: `-j` bounds the ThinLTO backends (fork issue #9).
+        if (comp.config.lto == .thin) {
+            try argv.append(gpa, try arena.print("--thinlto-jobs={d}", .{comp.thread_limit}));
         }
 
         if (import_memory) {

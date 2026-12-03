@@ -67,7 +67,12 @@ With `-fllvm-parts=1` every mode is what upstream does. With N parts:
 |---|---|---|---|
 | none | each part compiled on its own, in parallel | parts joined, optimized as one module, machine code generated in N parts in parallel | N objects |
 | `full` | parts joined; LLD optimizes | parts joined, full pre-link pipeline; LLD optimizes on one thread | 1 bitcode file |
-| `thin` | each part written without a summary; LLD joins them | the same | N bitcode files |
+| `thin` | each part is a thin module (O0 pre-link, with a summary); LLD runs ThinLTO | each part is a thin module; LLD imports between the Zig parts and the C and C++ objects, then optimizes and generates code in parallel, on at most `-j` threads | N bitcode files |
+
+`-flto=thin` with one part writes what upstream writes: bitcode without a summary, which LLD
+treats as a full-LTO module, so Zig and C code are optimized apart. Real ThinLTO for Zig code
+needs `-fllvm-parts` above 1. A program with module-level assembly, and a build with
+`-femit-llvm-ir` or `-femit-llvm-bc`, is joined into one such module.
 
 Analysis threads (`--sema-threads`) are usable in every row, because there are N IR builders
 whatever happens to the modules afterwards. `-flto=full -fllvm-split=thin` is an error, and so is
