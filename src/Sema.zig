@@ -7412,6 +7412,14 @@ fn analyzeCall(
         // The result is interned, so nothing refers to the AIR this call appended. Drop it: a memo
         // hit appends none, and whether this call hits depends on the analysis order (issue #12).
         if (zcu.sema.order_independent) {
+            // `@TypeOf` bodies inside the call are analyzed as runtime code, so they may have tracked
+            // allocations. The indices are about to be reused; forget what they meant.
+            for (@backingInt(block_inst)..sema.air_instructions.len) |i| {
+                const inst: Air.Inst.Index = @fromBackingInt(@intCast(i));
+                _ = sema.base_allocs.remove(inst);
+                _ = sema.maybe_comptime_allocs.remove(inst);
+                _ = sema.unresolved_inferred_allocs.swapRemove(inst);
+            }
             sema.air_instructions.shrinkRetainingCapacity(@backingInt(block_inst));
             sema.air_extra.shrinkRetainingCapacity(air_extra_start);
         }
