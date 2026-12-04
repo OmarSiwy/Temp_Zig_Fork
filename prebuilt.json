@@ -1,1 +1,7 @@
-{}
+{
+  "x86_64-linux": {
+    "source": "f9gbynp1bi4rlbwxg35sl954mmwx68xf-source",
+    "hash": "sha256-G5kPqWxdsYHBxC2I9X9qB0OaE8XU9t/5SvzEOlq2H8g=",
+    "url": "https://github.com/OmarSiwy/Temp_Zig_Fork/releases/download/zig-f9gbynp1bi4rlbwxg35sl954mmwx68xf/zig-x86_64-linux.tar.xz"
+  }
+}
