@@ -18,6 +18,27 @@ With the default split, ReleaseFast still optimizes one joined module, so it bar
 Builds that already run many small compiles at once (several modules under `zig build`) gain
 less.
 
+### Known behavior changes
+
+With more than one analysis thread (the default), three builtins can give results that differ from
+stock Zig. In each case stock Zig's result already depends on declaration order within a file.
+`--sema-threads=1` (or `ZIG_SEMA_THREADS=1`) restores stock behavior exactly.
+
+- **`@typeName`**: anonymous types and generic instances are named with a 16-digit content hash
+  instead of a counter, so `f__struct_2` becomes `f__struct_0274335d958f92ac` and `id__func_0`
+  becomes `id__func_<hash>`. Names of declared types are unchanged.
+- **`@compileLog`**: lines are sorted by source position. Lines that several instances of one
+  generic function print from the same position come in the order those instances are first
+  referenced in the source, which can differ from stock Zig's work-queue order.
+- **`@errorFromInt`** at comptime: every error name in the program's files is numbered before
+  analysis starts, so an integer that stock Zig rejects ("integer value '3' represents no error")
+  because that name was not analyzed yet can be accepted. Error integers for names that exist only
+  at comptime (built with `@field`, or written only as `anyerror.Foo`) may differ.
+
+Other differences (which unit a dependency-loop error starts from, "referenced by" notes, and
+branch quotas of generic instances) are listed in
+[doc/parallel-sema.md](doc/parallel-sema.md#allowed-differences-from-a-one-thread-build).
+
 ![ZIG](https://ziglang.org/img/zig-logo-dynamic.svg)
 
 A general-purpose programming language and toolchain for maintaining
