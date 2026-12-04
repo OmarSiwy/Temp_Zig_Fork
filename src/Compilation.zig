@@ -8207,6 +8207,10 @@ pub fn addLinkLib(comp: *Compilation, lib_name: []const u8) !void {
     // This happens when an `extern "foo"` function is referenced.
     // If we haven't seen this library yet and we're targeting Windows, we need
     // to queue up a work item to produce the DLL import library for this.
+    // Sema calls this from analysis threads (`--sema-threads`); `performAllTheWork` only reads the
+    // list again after they finish.
+    if (comp.zcu) |zcu| Zcu.SemaParallel.lockSide(zcu);
+    defer if (comp.zcu) |zcu| Zcu.SemaParallel.unlockSide(zcu);
     const gop = try comp.windows_libs.getOrPut(comp.gpa, lib_name);
     if (!gop.found_existing) {
         errdefer _ = comp.windows_libs.pop();
