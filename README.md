@@ -20,8 +20,9 @@ less.
 
 ### Known behavior changes
 
-With more than one analysis thread (the default), three builtins can give results that differ from
-stock Zig. In each case stock Zig's result already depends on declaration order within a file.
+By default, three builtins can give results that differ from stock Zig. This holds whatever thread
+count the default picks on your machine, even one, so the same code behaves the same on every host.
+In each case stock Zig's result already depends on declaration order within a file.
 `--sema-threads=1` (or `ZIG_SEMA_THREADS=1`) restores stock behavior exactly.
 
 - **`@typeName`**: anonymous types and generic instances are named with a 16-digit content hash

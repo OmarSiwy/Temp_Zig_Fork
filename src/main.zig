@@ -3633,7 +3633,10 @@ fn buildOutputType(
         std.math.maxInt(Zcu.PerThread.IdBacking),
     );
     try setThreadLimit(arena, thread_limit);
-    if (!sema_threads_set) sema_config.threads = autoSemaThreads(thread_limit);
+    if (!sema_threads_set) {
+        sema_config.threads = autoSemaThreads(thread_limit);
+        sema_config.order_independent = true;
+    }
 
     for (create_module.c_source_files.items) |*src| {
         dev.check(.c_compiler);
@@ -5295,7 +5298,10 @@ fn jitCmdInner(
             .emit_bin = .yes_cache,
             .self_exe_path = self_exe_path,
             .thread_limit = thread_limit,
-            .sema_config = .{ .threads = semaThreadsFromEnv(environ_map) orelse autoSemaThreads(thread_limit) },
+            .sema_config = if (semaThreadsFromEnv(environ_map)) |n|
+                .{ .threads = n }
+            else
+                .{ .threads = autoSemaThreads(thread_limit), .order_independent = true },
             .cache_mode = .whole,
             .environ_map = environ_map,
         }) catch |err| switch (err) {
