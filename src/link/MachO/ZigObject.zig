@@ -695,10 +695,8 @@ pub fn uavSymbol(
             return @fromBackingInt(@intCast(metadata.symbol_index));
     }
 
-    var name_buf: [32]u8 = undefined;
-    const name = std.mem.print(&name_buf, "__anon_{d}", .{
-        @backingInt(uav),
-    }) catch unreachable;
+    var name_buf: link.MadeUpNameBuffer = undefined;
+    const name = try link.uavName(zcu, &name_buf, @backingInt(uav), uav);
     const sym_index = self.lowerConst(
         macho_file,
         pt,
@@ -1328,6 +1326,11 @@ fn updateLazySymbol(
     defer aw.deinit();
 
     const name_str = blk: {
+        if (zcu.sema.order_independent) {
+            // The printed type name below is not unique.
+            var name_buf: link.MadeUpNameBuffer = undefined;
+            break :blk try self.addString(gpa, try link.lazyName(zcu, &name_buf, 0, lazy_sym));
+        }
         const name = try std.fmt.allocPrint(gpa, "__lazy_{s}_{f}", .{
             @tagName(lazy_sym.kind),
             Type.fromInterned(lazy_sym.ty).fmt(zcu),

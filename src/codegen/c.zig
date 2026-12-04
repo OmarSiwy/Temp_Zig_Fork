@@ -505,6 +505,9 @@ pub const Function = struct {
     /// Maps from `loop_switch_br` instructions to the allocated local used
     /// for the switch cond. Dispatches should set this local to the new cond.
     loop_switch_conds: std.AutoHashMapUnmanaged(Air.Inst.Index, LocalIndex) = .empty,
+    /// Under `-freproducible` (issue #12), loop labels are numbered in emission order rather than
+    /// by AIR index, which can differ by analysis order without changing the emitted code.
+    loop_ids: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
 
     const indent_width = 1;
     const indent_char = ' ';
@@ -667,6 +670,7 @@ pub const Function = struct {
         f.need_never_tail_funcs.deinit(gpa);
         f.need_never_inline_funcs.deinit(gpa);
         f.loop_switch_conds.deinit(gpa);
+        f.loop_ids.deinit(gpa);
     }
 
     fn typeOf(f: *Function, inst: Air.Inst.Ref) Type {
@@ -776,7 +780,7 @@ pub const DeclGen = struct {
         }
 
         try w.writeByte('&');
-        try renderUavName(w, uav_val);
+        try renderUavName(w, uav_val, dg.pt.zcu);
 
         // Indicate that the anon decl should be rendered to the output so that
         // our reference above is not undefined.
@@ -979,7 +983,7 @@ pub const DeclGen = struct {
         // Otherwise, use a UAV.
         const gop = try dg.uavs.getOrPut(dg.gpa, val.toIntern());
         if (!gop.found_existing) gop.value_ptr.* = .none;
-        try renderUavName(w, val);
+        try renderUavName(w, val, dg.pt.zcu);
     }
 
     fn renderValue(
@@ -1801,11 +1805,11 @@ pub const DeclGen = struct {
         }
         switch (name) {
             .nav => |nav| try renderNavName(w, nav, ip),
-            .nav_never_tail => |nav| try w.print("zig_never_tail_{f}__{d}", .{
-                fmtIdentUnsolo(ip.getNav(nav).name.toSlice(ip)), @backingInt(nav),
+            .nav_never_tail => |nav| try w.print("zig_never_tail_{f}__{f}", .{
+                fmtIdentUnsolo(ip.getNav(nav).name.toSlice(ip)), idOfNav(@fieldParentPtr("intern_pool", ip), nav),
             }),
-            .nav_never_inline => |nav| try w.print("zig_never_inline_{f}__{d}", .{
-                fmtIdentUnsolo(ip.getNav(nav).name.toSlice(ip)), @backingInt(nav),
+            .nav_never_inline => |nav| try w.print("zig_never_inline_{f}__{f}", .{
+                fmtIdentUnsolo(ip.getNav(nav).name.toSlice(ip)), idOfNav(@fieldParentPtr("intern_pool", ip), nav),
             }),
             .@"export" => |@"export"| try w.print("{f}", .{fmtIdentSolo(@"export".extern_name.toSlice(ip))}),
         }
@@ -1895,7 +1899,7 @@ pub const DeclGen = struct {
         switch (name) {
             .new_local, .local => |i| try w.print("t{d}", .{i}),
             .arg => |i| try w.print("a{d}", .{i}),
-            .constant => |uav| try renderUavName(w, uav),
+            .constant => |uav| try renderUavName(w, uav, dg.pt.zcu),
             .nav => |nav| try renderNavName(w, nav, ip),
             .identifier => |ident| try w.print("{f}", .{fmtIdentSolo(ident)}),
             else => unreachable,
@@ -1906,7 +1910,7 @@ pub const DeclGen = struct {
     fn writeCValue(dg: *DeclGen, w: *Writer, c_value: CValue) Error!void {
         switch (c_value) {
             .none, .new_local, .local, .local_ref => unreachable,
-            .constant => |uav| try renderUavName(w, uav),
+            .constant => |uav| try renderUavName(w, uav, dg.pt.zcu),
             .arg => unreachable,
             .field => |i| try w.print("f{d}", .{i}),
             .nav => |nav| try renderNavName(w, nav, &dg.pt.zcu.intern_pool),
@@ -2208,10 +2212,10 @@ pub fn genTagNameFn(
     if (!zcu.comp.config.root_strip) try w.print("/* @tagName({f}) */\n", .{
         loaded_enum.fqn.fmt(ip),
     });
-    try w.print("static {s} zig_tagName_{f}__{d}({s} tag) {{\n", .{
+    try w.print("static {s} zig_tagName_{f}__{f}({s} tag) {{\n", .{
         slice_const_u8_sentinel_0_type_name,
         fmtIdentUnsolo(loaded_enum.fqn.toSlice(ip)),
-        @backingInt(enum_ty.toIntern()),
+        idOfValue(zcu, enum_ty.toIntern()),
         enum_type_name,
     });
     for (loaded_enum.field_names.get(ip), 0..) |field_name, field_index| {
@@ -2623,7 +2627,7 @@ pub fn genExports(dg: *DeclGen, w: *Writer, exported: Zcu.Exported, export_indic
     try w.writeAll("#define ");
     switch (exported) {
         .nav => |nav| try renderNavName(w, nav, ip),
-        .uav => |uav| try renderUavName(w, Value.fromInterned(uav)),
+        .uav => |uav| try renderUavName(w, Value.fromInterned(uav), dg.pt.zcu),
     }
     try w.writeByte(' ');
     try w.print("{f}", .{fmtIdentSolo(main_name.toSlice(ip))});
@@ -4135,14 +4139,14 @@ fn airCall(
                 .auto, .always_tail => try renderNavName(w, fn_nav, ip),
                 .never_tail => {
                     try f.need_never_tail_funcs.put(gpa, fn_nav, {});
-                    try w.print("zig_never_tail_{f}__{d}", .{
-                        fmtIdentUnsolo(ip.getNav(fn_nav).name.toSlice(ip)), @backingInt(fn_nav),
+                    try w.print("zig_never_tail_{f}__{f}", .{
+                        fmtIdentUnsolo(ip.getNav(fn_nav).name.toSlice(ip)), idOfNav(zcu, fn_nav),
                     });
                 },
                 .never_inline => {
                     try f.need_never_inline_funcs.put(gpa, fn_nav, {});
-                    try w.print("zig_never_inline_{f}__{d}", .{
-                        fmtIdentUnsolo(ip.getNav(fn_nav).name.toSlice(ip)), @backingInt(fn_nav),
+                    try w.print("zig_never_inline_{f}__{f}", .{
+                        fmtIdentUnsolo(ip.getNav(fn_nav).name.toSlice(ip)), idOfNav(zcu, fn_nav),
                     });
                 },
                 else => unreachable,
@@ -4377,7 +4381,16 @@ fn airBr(f: *Function, inst: Air.Inst.Index) !void {
 
 fn airRepeat(f: *Function, inst: Air.Inst.Index) !void {
     const repeat = f.air.instructions.items(.data)[@backingInt(inst)].repeat;
-    try f.code.writer.print("goto zig_loop_{d};\n", .{@backingInt(repeat.loop_inst)});
+    try f.code.writer.print("goto zig_loop_{d};\n", .{try loopId(f, repeat.loop_inst)});
+}
+
+/// Label number of a loop: its AIR index, or under `-freproducible` its emission order.
+fn loopId(f: *Function, loop_inst: Air.Inst.Index) !u32 {
+    const zcu = f.dg.pt.zcu;
+    if (!zcu.sema.reproducible()) return @backingInt(loop_inst);
+    const gop = try f.loop_ids.getOrPut(f.dg.gpa, loop_inst);
+    if (!gop.found_existing) gop.value_ptr.* = f.loop_ids.count() - 1;
+    return gop.value_ptr.*;
 }
 
 fn airSwitchDispatch(f: *Function, inst: Air.Inst.Index) !void {
@@ -4666,7 +4679,7 @@ fn airLoop(f: *Function, inst: Air.Inst.Index) !void {
     // this label. Since we need a label for arbitrary `repeat`
     // anyway, there's actually no need to use a "real" looping
     // construct at all!
-    try w.print("zig_loop_{d}:", .{@backingInt(inst)});
+    try w.print("zig_loop_{d}:", .{try loopId(f, inst)});
     try f.newline();
     try genBodyInner(f, block.body); // no need to restore state, we're noreturn
 }
@@ -6700,9 +6713,9 @@ fn airTagName(f: *Function, inst: Air.Inst.Index) !CValue {
     const local = try f.allocLocal(inst, inst_ty);
     try f.writeCValue(w, local, .other);
     try f.need_tag_name_funcs.put(gpa, enum_ty.toIntern(), {});
-    try w.print(" = zig_tagName_{f}__{d}(", .{
+    try w.print(" = zig_tagName_{f}__{f}(", .{
         fmtIdentUnsolo(enum_ty.containerTypeName(ip).fqn.toSlice(ip)),
-        @backingInt(enum_ty.toIntern()),
+        idOfValue(zcu, enum_ty.toIntern()),
     });
     try f.writeCValue(w, operand, .other);
     try w.writeAll(");");
@@ -8082,6 +8095,36 @@ fn renderErrorName(w: *Writer, err_name: []const u8) Writer.Error!void {
     try w.print("zig_error_{f}", .{fmtIdentUnsolo(err_name)});
 }
 
+/// Suffix that makes a C name unique (issue #12). Upstream prints the intern-pool index, which
+/// depends on which thread created the value. Under `-freproducible` this prints the P7 content
+/// identity instead, so names are the same on every run.
+pub const IdSuffix = struct {
+    zcu: *const Zcu,
+    what: union(enum) { value: InternPool.Index, nav: InternPool.Nav.Index },
+
+    pub fn format(s: IdSuffix, w: *Writer) Writer.Error!void {
+        if (!s.zcu.sema.reproducible()) return switch (s.what) {
+            .value => |v| w.print("{d}", .{@backingInt(v)}),
+            .nav => |n| w.print("{d}", .{@backingInt(n)}),
+        };
+        try w.print("{x:0>16}", .{switch (s.what) {
+            .value => |v| Zcu.Identity.ofValueUncached(s.zcu, v),
+            .nav => |n| Zcu.Identity.ofNavUncached(s.zcu, n),
+        } catch |err| switch (err) {
+            // Callers print into memory, and turn this back into `error.OutOfMemory`.
+            error.OutOfMemory => return error.WriteFailed,
+        }});
+    }
+};
+
+pub fn idOfValue(zcu: *const Zcu, v: InternPool.Index) IdSuffix {
+    return .{ .zcu = zcu, .what = .{ .value = v } };
+}
+
+pub fn idOfNav(zcu: *const Zcu, n: InternPool.Nav.Index) IdSuffix {
+    return .{ .zcu = zcu, .what = .{ .nav = n } };
+}
+
 fn renderNavName(w: *Writer, nav_index: InternPool.Nav.Index, ip: *const InternPool) !void {
     const nav = ip.getNav(nav_index);
     if (nav.getExtern(ip)) |@"extern"| {
@@ -8092,13 +8135,14 @@ fn renderNavName(w: *Writer, nav_index: InternPool.Nav.Index, ip: *const InternP
         // MSVC has a limit of 4095 character token length limit, and fmtIdent can (worst case),
         // expand to 3x the length of its input, but let's cut it off at a much shorter limit.
         const fqn_slice = ip.getNav(nav_index).fqn.toSlice(ip);
-        try w.print("{f}__{d}", .{
+        const zcu: *const Zcu = @fieldParentPtr("intern_pool", ip);
+        try w.print("{f}__{f}", .{
             fmtIdentUnsolo(fqn_slice[0..@min(fqn_slice.len, 100)]),
-            @backingInt(nav_index),
+            idOfNav(zcu, nav_index),
         });
     }
 }
 
-fn renderUavName(w: *Writer, uav: Value) !void {
-    try w.print("__anon_{d}", .{@backingInt(uav.toIntern())});
+fn renderUavName(w: *Writer, uav: Value, zcu: *const Zcu) !void {
+    try w.print("__anon_{f}", .{idOfValue(zcu, uav.toIntern())});
 }

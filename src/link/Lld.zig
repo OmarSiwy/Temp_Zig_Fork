@@ -287,13 +287,8 @@ fn linkAsArchive(lld: *Lld, arena: Allocator) link.Error!void {
     const directory = base.emit.root_dir; // Just an alias to make it shorter to type.
     const full_out_path = try directory.join(arena, &[_][]const u8{base.emit.sub_path});
     const full_out_path_z = try arena.dupeSentinel(u8, full_out_path, 0);
-    const opt_zcu = comp.zcu;
 
-    const zcu_obj_path: ?Cache.Path = if (opt_zcu) |zcu| p: {
-        break :p try comp.resolveEmitPathFlush(arena, .temp, zcu.llvm_object_basename.?);
-    } else null;
-
-    log.debug("zcu_obj_path={?f}", .{zcu_obj_path});
+    const zcu_obj_paths = try comp.zcuObjectPaths(arena);
 
     const compiler_rt_path: ?Cache.Path = if (comp.compiler_rt_strat == .obj)
         comp.compiler_rt_obj.?.full_object_path
@@ -317,7 +312,7 @@ fn linkAsArchive(lld: *Lld, arena: Allocator) link.Error!void {
     };
 
     try object_files.ensureUnusedCapacity(arena, comp.c_objects.items.len +
-        comp.win32_resources.items.len + 2);
+        comp.win32_resources.items.len + zcu_obj_paths.len + 2);
 
     for (comp.c_objects.items) |c_object| {
         object_files.appendAssumeCapacity(try c_object.status.success.object_path.toStringZ(arena));
@@ -325,7 +320,7 @@ fn linkAsArchive(lld: *Lld, arena: Allocator) link.Error!void {
     for (comp.win32_resources.items) |win32_resource| {
         object_files.appendAssumeCapacity(try arena.dupeSentinel(u8, win32_resource.status.success.res_path, 0));
     }
-    if (zcu_obj_path) |p| object_files.appendAssumeCapacity(try p.toStringZ(arena));
+    for (zcu_obj_paths) |p| object_files.appendAssumeCapacity(try p.toStringZ(arena));
     if (compiler_rt_path) |p| object_files.appendAssumeCapacity(try p.toStringZ(arena));
     if (ubsan_rt_path) |p| object_files.appendAssumeCapacity(try p.toStringZ(arena));
 
@@ -385,9 +380,7 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
     const directory = base.emit.root_dir; // Just an alias to make it shorter to type.
     const full_out_path = try directory.join(arena, &[_][]const u8{base.emit.sub_path});
 
-    const zcu_obj_path: ?Cache.Path = if (comp.zcu) |zcu| p: {
-        break :p try comp.resolveEmitPathFlush(arena, .temp, zcu.llvm_object_basename.?);
-    } else null;
+    const zcu_obj_paths = try comp.zcuObjectPaths(arena);
 
     const is_lib = comp.config.output_mode == .Lib;
     const is_dyn_lib = comp.config.link_mode == .dynamic and is_lib;
@@ -413,8 +406,8 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
             if (comp.c_objects.items.len != 0)
                 break :blk comp.c_objects.items[0].status.success.object_path;
 
-            if (zcu_obj_path) |p|
-                break :blk p;
+            if (zcu_obj_paths.len != 0)
+                break :blk zcu_obj_paths[0]; // object output is never split
 
             // TODO I think this is unreachable. Audit this situation when solving the above TODO
             // regarding eliding redundant object -> object transformations.
@@ -473,6 +466,11 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
                 .small => try argv.append("-OPT:lldlto=2"),
                 .fast, .safe => try argv.append("-OPT:lldlto=3"),
             }
+        }
+        // LLD runs its ThinLTO backends on every core unless told otherwise. `-j` bounds them, like
+        // every other pool of this build (fork issue #9). The output does not depend on the number.
+        if (comp.config.lto == .thin) {
+            try argv.append(try arena.print("-OPT:lldltojobs={d}", .{comp.thread_limit}));
         }
         if (comp.config.output_mode == .Exe) {
             try argv.append(try arena.print("-STACK:{d}", .{base.stack_size}));
@@ -571,7 +569,7 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
             try argv.append(win32_resource.status.success.res_path);
         }
 
-        if (zcu_obj_path) |p| {
+        for (zcu_obj_paths) |p| {
             try argv.append(try p.toString(arena));
         }
 
@@ -777,9 +775,7 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
     const directory = base.emit.root_dir; // Just an alias to make it shorter to type.
     const full_out_path = try directory.join(arena, &[_][]const u8{base.emit.sub_path});
 
-    const zcu_obj_path: ?Cache.Path = if (comp.zcu) |zcu| p: {
-        break :p try comp.resolveEmitPathFlush(arena, .temp, zcu.llvm_object_basename.?);
-    } else null;
+    const zcu_obj_paths = try comp.zcuObjectPaths(arena);
 
     const output_mode = comp.config.output_mode;
     const is_obj = output_mode == .Obj;
@@ -825,8 +821,8 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
             if (comp.c_objects.items.len != 0)
                 break :blk comp.c_objects.items[0].status.success.object_path;
 
-            if (zcu_obj_path) |p|
-                break :blk p;
+            if (zcu_obj_paths.len != 0)
+                break :blk zcu_obj_paths[0]; // object output is never split
 
             // TODO I think this is unreachable. Audit this situation when solving the above TODO
             // regarding eliding redundant object -> object transformations.
@@ -884,6 +880,10 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
                 .small => try argv.append("--lto-O2"),
                 .fast, .safe => try argv.append("--lto-O3"),
             }
+        }
+        // As for COFF: `-j` bounds the ThinLTO backends (fork issue #9).
+        if (comp.config.lto == .thin) {
+            try argv.append(try arena.print("--thinlto-jobs={d}", .{comp.thread_limit}));
         }
         switch (comp.root_mod.optimize_mode) {
             .debug => {},
@@ -1127,7 +1127,7 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
             try argv.append(try c_object.status.success.object_path.toString(arena));
         }
 
-        if (zcu_obj_path) |p| {
+        for (zcu_obj_paths) |p| {
             try argv.append(try p.toString(arena));
         }
 
@@ -1396,9 +1396,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
     const directory = base.emit.root_dir; // Just an alias to make it shorter to type.
     const full_out_path = try directory.join(arena, &[_][]const u8{base.emit.sub_path});
 
-    const zcu_obj_path: ?Cache.Path = if (comp.zcu) |zcu| p: {
-        break :p try comp.resolveEmitPathFlush(arena, .temp, zcu.llvm_object_basename.?);
-    } else null;
+    const zcu_obj_paths = try comp.zcuObjectPaths(arena);
 
     const is_obj = comp.config.output_mode == .Obj;
     const compiler_rt_path: ?Cache.Path = blk: {
@@ -1422,8 +1420,8 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             if (comp.c_objects.items.len != 0)
                 break :blk comp.c_objects.items[0].status.success.object_path;
 
-            if (zcu_obj_path) |p|
-                break :blk p;
+            if (zcu_obj_paths.len != 0)
+                break :blk zcu_obj_paths[0]; // object output is never split
 
             // TODO I think this is unreachable. Audit this situation when solving the above TODO
             // regarding eliding redundant object -> object transformations.
@@ -1456,6 +1454,10 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
                 .small => try argv.append("-O2"),
                 .fast, .safe => try argv.append("-O3"),
             }
+        }
+        // As for COFF: `-j` bounds the ThinLTO backends (fork issue #9).
+        if (comp.config.lto == .thin) {
+            try argv.append(try arena.print("--thinlto-jobs={d}", .{comp.thread_limit}));
         }
 
         if (import_memory) {
@@ -1599,7 +1601,7 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
         for (comp.c_objects.items) |c_object| {
             try argv.append(try c_object.status.success.object_path.toString(arena));
         }
-        if (zcu_obj_path) |p| {
+        for (zcu_obj_paths) |p| {
             try argv.append(try p.toString(arena));
         }
 

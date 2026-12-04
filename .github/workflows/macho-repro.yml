@@ -1,0 +1,102 @@
+# Mach-O output has the same bytes on every run (fork issue #12).
+#
+# The compiler is built on Linux, natively and for aarch64-macos, because the macOS runner has too
+# little memory to build it. The Linux job cross-compiles the test programs; the macOS job builds
+# them natively, runs them, and checks that both hosts write the same file for the same target.
+#
+# No secrets are used. Actions are pinned to commits; the tag each commit had when it was pinned is
+# in the comment. The two downloads are checked against the hashes below before they are unpacked.
+name: macho-repro
+
+on:
+  # By hand only: Mach-O output is not reproducible yet. Upstream puts the ZCU object in a randomly
+  # named directory, and the executable records its path.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macho-repro-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # sha256 of https://ziglang.org/deps/zig+llvm+lld+clang-<target>-0.18.0-dev.92+1e1964473.tar.xz
+  # for x86_64-linux-musl and aarch64-macos-none, computed from the files as downloaded on
+  # 2026-12-03. Upstream publishes no checksum for them, so these say "the same bytes as then".
+  DEPS_LINUX_SHA256: "3d59a8b9ac5ed3c1a046e550f35b5fb89cb5cd5ebf177cdf1ca00ad8150994e1"
+  DEPS_MACOS_SHA256: "5daddeaad6e135ae4bd09d6c2b4c5a30873b58d10671c13fb8ac1af246df05e6"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Cache the built compilers
+        id: compilers
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: out
+          key: zig-${{ hashFiles('src/**', 'lib/**', 'stage1/**', 'bootstrap.c', 'build.zig', 'build.zig.zon', 'CMakeLists.txt', 'cmake/**', 'ci/macho-build.sh') }}
+
+      - name: Cache the LLVM archives
+        if: steps.compilers.outputs.cache-hit != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: deps
+          key: deps-0.18.0-dev.92+1e1964473-${{ env.DEPS_LINUX_SHA256 }}-${{ env.DEPS_MACOS_SHA256 }}
+
+      - name: Build the compiler for Linux and for macOS
+        if: steps.compilers.outputs.cache-hit != 'true'
+        run: DEPS_DIR="$PWD/deps" OUT="$PWD/out" ci/macho-build.sh
+
+      - name: Same bytes on every run, cross-compiled
+        run: ci/macho-repro.sh out/native/bin/zig aarch64-macos
+
+      - name: Hashes of stripped builds, to compare with the macOS host
+        run: MACHO_REPRO_RUNS=1 MACHO_REPRO_STRIP=1 MACHO_REPRO_HASHES="$PWD/hashes-linux.txt" ci/macho-repro.sh out/native/bin/zig aarch64-macos
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-compiler
+          path: |
+            out/macos/bin/zig
+            hashes-linux.txt
+          if-no-files-found: error
+          retention-days: 3
+
+  macos:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-compiler
+          path: artifact
+
+      # An artifact does not keep the executable bit.
+      - run: chmod +x artifact/out/macos/bin/zig
+
+      - name: Same bytes on every run, native, signed and run
+        run: ci/macho-repro.sh artifact/out/macos/bin/zig
+
+      - name: The test can fail
+        run: |
+          if MACHO_REPRO_BREAK=1 MACHO_REPRO_RUNS=2 MACHO_REPRO_CONFIGS=1:1 ci/macho-repro.sh artifact/out/macos/bin/zig; then
+            echo "the check passed although every output was damaged"
+            exit 1
+          fi
+
+      - name: Both hosts write the same file
+        run: |
+          MACHO_REPRO_RUNS=1 MACHO_REPRO_STRIP=1 MACHO_REPRO_HASHES="$PWD/hashes-macos.txt" ci/macho-repro.sh artifact/out/macos/bin/zig aarch64-macos
+          diff artifact/hashes-linux.txt hashes-macos.txt

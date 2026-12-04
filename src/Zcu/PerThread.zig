@@ -278,6 +278,8 @@ pub fn update(
 
     try zcu.flushRetryableFailures();
 
+    if (zcu.sema.order_independent) try pt.seedErrorNames();
+
     zcu.sema_prog_node = main_progress_node.start("Semantic Analysis", 0);
     if (comp.bin_file != null) {
         zcu.codegen_prog_node = main_progress_node.start("Code Generation", 0);
@@ -317,37 +319,138 @@ pub fn update(
     const tracy_trace = traceNamed(@src(), "sema_loop");
     defer tracy_trace.end();
 
+    // With `--sema-threads N` (issue #7), workers analyze units in parallel until none is ready.
+    // Units that hit a dependency loop or would make the result depend on timing are deferred
+    // and retried below on one thread (issue #4).
+    const worker_count = pt.semaWorkerCount();
+    if (worker_count > 1) try Zcu.SemaParallel.runWorkers(pt, worker_count, runUnit);
+
     // This is the main semantic analysis loop, which is essentially the main loop of the whole
     // Zig compilation pipeline. It selects some `AnalUnit` which we know needs to be analyzed,
     // and analyzes it, which may in turn discover more `AnalUnit`s which we need to analyze.
-    while (try zcu.findOutdatedToAnalyze()) |unit| {
-        const maybe_err: UpdateUnitError!void = switch (unit.unwrap()) {
-            .@"comptime" => |cu| pt.ensureComptimeUnitUpToDate(cu),
-            .nav_ty => |nav| pt.ensureNavTypeUpToDate(nav, null),
-            .nav_val => |nav| pt.ensureNavValUpToDate(nav, null),
-            .type_layout => |ty| pt.ensureTypeLayoutUpToDate(.fromInterned(ty), null),
-            .struct_defaults => |ty| res: {
-                // Unlike the other functions, this one requires that the type layout is resolved first.
-                pt.ensureTypeLayoutUpToDate(.fromInterned(ty), null) catch |err| switch (err) {
-                    error.OutOfMemory,
-                    error.Canceled,
-                    => |e| return e,
+    const st = Zcu.SemaParallel.thread(zcu, pt.tid);
+    while (true) { // ends after one serial tail: units are deferred at most once
+        while (try zcu.findOutdatedToAnalyze()) |unit| {
+            try runUnit(pt, unit);
+            st.deferring = false;
+        }
+        if (!try Zcu.SemaParallel.requeueDeferred(zcu)) break;
+    }
+    zcu.sema.in_serial_tail = false;
+    if (zcu.sema.order_independent) try Zcu.SemaParallel.sortOutputs(zcu);
+    if (zcu.sema.config.stats) Zcu.SemaParallel.printStats(zcu);
+}
 
-                    error.AnalysisFail => {},
-                };
-                break :res pt.ensureStructDefaultsUpToDate(.fromInterned(ty), null);
+/// Interns every error name that appears in the ZIR of an alive file, in a fixed order (files by
+/// path, then instruction order), before analysis starts (issue #5, part 1). Error integers and the
+/// string indices that order error sets then do not depend on which thread reaches a name first.
+/// Names that exist only at comptime (`@field(anyerror, ...)`, `anyerror.Foo`) are not covered;
+/// they are allowed difference 1 in `doc/parallel-sema.md`.
+fn seedErrorNames(pt: Zcu.PerThread) Allocator.Error!void {
+    assert(pt.tid == .main);
+    const zcu = pt.zcu;
+    const gpa = zcu.gpa;
+
+    const files = try gpa.dupe(Zcu.File.Index, zcu.alive_files.keys());
+    defer gpa.free(files);
+    std.mem.sort(Zcu.File.Index, files, zcu, struct {
+        fn lessThan(z: *Zcu, a: Zcu.File.Index, b: Zcu.File.Index) bool {
+            const pa = z.fileByIndex(a).path;
+            const pb = z.fileByIndex(b).path;
+            return (std.math.order(@backingInt(pa.root), @backingInt(pb.root)).differ() orelse
+                std.mem.order(u8, pa.sub_path, pb.sub_path)) == .lt;
+        }
+    }.lessThan);
+
+    for (files) |file_index| {
+        const zir = zcu.fileByIndex(file_index).zir orelse continue;
+        // AstGen drops a declaration which has an error, but its instructions stay in the list. A switch
+        // gets its payload last, so a dropped one may have none. Names which only appear in prongs are
+        // then numbered during analysis. That cannot show in an output file: there is an error to report.
+        const switch_payloads_valid = !zir.hasCompileErrors();
+        const tags = zir.instructions.items(.tag);
+        const datas = zir.instructions.items(.data);
+        for (tags, datas, 0..) |tag, data, i| switch (tag) {
+            .error_value, .ret_err_value => try pt.seedErrorName(zir.nullTerminatedString(data.str_tok.start)),
+            .error_set_decl => {
+                const extra = zir.extraData(Zir.Inst.ErrorSetDecl, data.pl_node.payload_index);
+                const names: []const Zir.NullTerminatedString = @ptrCast(zir.extra[extra.end..][0..extra.data.fields_len]);
+                for (names) |name| try pt.seedErrorName(zir.nullTerminatedString(name));
             },
-            .memoized_state => |stage| pt.ensureMemoizedStateUpToDate(stage, null),
-            .func => |func| pt.ensureFuncBodyUpToDate(func, null),
-        };
-        maybe_err catch |err| switch (err) {
-            error.OutOfMemory,
-            error.Canceled,
-            => |e| return e,
-
-            error.AnalysisFail => {},
+            .switch_block, .switch_block_ref, .switch_block_err_union => if (switch_payloads_valid) {
+                const sb = zir.getSwitchBlock(@fromBackingInt(@intCast(i)));
+                for (sb.item_infos) |info| switch (info.unwrap()) {
+                    .error_value => |name| try pt.seedErrorName(zir.nullTerminatedString(name)),
+                    .enum_literal, .body_len, .under => {},
+                };
+            },
+            else => {},
         };
     }
+}
+
+fn seedErrorName(pt: Zcu.PerThread, bytes: [:0]const u8) Allocator.Error!void {
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const name = try ip.getOrPutString(zcu.gpa, zcu.comp.io, pt.tid, bytes, .no_embedded_nulls);
+    _ = try ip.getErrorValue(zcu.gpa, zcu.comp.io, pt.tid, name);
+}
+
+/// Analyzes one unit picked by the main loop or by a worker.
+fn runUnit(pt: Zcu.PerThread, unit: AnalUnit) (Allocator.Error || Io.Cancelable)!void {
+    const maybe_err: UpdateUnitError!void = switch (unit.unwrap()) {
+        .@"comptime" => |cu| pt.ensureComptimeUnitUpToDate(cu),
+        .nav_ty => |nav| pt.ensureNavTypeUpToDate(nav, null),
+        .nav_val => |nav| pt.ensureNavValUpToDate(nav, null),
+        .type_layout => |ty| pt.ensureTypeLayoutUpToDate(.fromInterned(ty), null),
+        .struct_defaults => |ty| res: {
+            // Unlike the other functions, this one requires that the type layout is resolved first.
+            pt.ensureTypeLayoutUpToDate(.fromInterned(ty), null) catch |err| switch (err) {
+                error.OutOfMemory,
+                error.Canceled,
+                => |e| return e,
+
+                error.AnalysisFail => {},
+            };
+            break :res pt.ensureStructDefaultsUpToDate(.fromInterned(ty), null);
+        },
+        .memoized_state => |stage| pt.ensureMemoizedStateUpToDate(stage, null),
+        .func => |func| pt.ensureFuncBodyUpToDate(func, null),
+    };
+    maybe_err catch |err| switch (err) {
+        error.OutOfMemory,
+        error.Canceled,
+        => |e| return e,
+
+        error.AnalysisFail => {},
+    };
+}
+
+/// How many threads analyze in parallel this update. 1 unless `--sema-threads` asked for more
+/// and every condition for a parallel first build holds (issue #7, "Flag").
+fn semaWorkerCount(pt: Zcu.PerThread) u32 {
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const requested = zcu.sema.config.threads;
+    if (requested <= 1) return 1;
+    if (InternPool.single_threaded) return 1;
+    if (build_options.io_mode != .threaded) return 1;
+    // Deferral re-runs units with `resetUnit`, which needs incremental support compiled in.
+    if (!dev.env.supports(.incremental)) return 1;
+    // Later incremental updates (#10): the dependency graph is only changed under the graph and
+    // side locks, so workers are safe. They start only when enough units are outdated to pay for
+    // waking them; the first update (generation 0) always qualifies.
+    if (comp.config.incremental and zcu.generation > 0 and
+        zcu.outdated.count() < zcu.sema.config.parallel_update_min) return 1;
+    // Link tasks must run on the linker's own thread, not on the analysis threads. LLVM allows that
+    // only with `-fllvm-parts` above 1.
+    if (!zcu.backendSupportsFeature(.separate_thread)) return 1;
+    // (With `-fno-emit-bin` there is no linker, and link tasks do nothing.)
+    if (comp.link_queue.future == null and comp.bin_file != null) return 1;
+    // One thread id per thread: the linker keeps one for the whole update.
+    if (comp.thread_limit < 3) return 1;
+    const max: u32 = @intCast(@min(comp.thread_limit - 1, zcu.sema.threads.len - 1));
+    return @min(requested, max);
 }
 fn workerUpdateBuiltinFile(comp: *Compilation, file: *Zcu.File) void {
     Builtin.updateFileOnDisk(file, comp) catch |err|
@@ -1039,7 +1142,11 @@ pub fn ensureFilePopulated(pt: Zcu.PerThread, file_index: Zcu.File.Index) (Alloc
     const tracy_trace = traceNamed(@src(), "create_file_struct");
     defer tracy_trace.end();
 
-    if (zcu.comp.time_report) |*tr| tr.stats.n_imported_files += 1;
+    if (zcu.comp.time_report) |*tr| {
+        Zcu.SemaParallel.lockSide(zcu);
+        defer Zcu.SemaParallel.unlockSide(zcu);
+        tr.stats.n_imported_files += 1;
+    }
 
     const file = zcu.fileByIndex(file_index);
     assert(file.getMode() == .zig);
@@ -1058,7 +1165,13 @@ pub fn ensureFilePopulated(pt: Zcu.PerThread, file_index: Zcu.File.Index) (Alloc
         .any_field_aligns = struct_decl.field_align_body_lens != null,
         .packed_backing_mode = if (struct_decl.backing_int_type_body != null) .explicit else .auto,
     })) {
-        .existing => unreachable, // it would have been set as `zcu.fileRootType` already
+        .existing => |ty| {
+            // Another analysis thread built it while this one was looking (issue #6). Setting the
+            // same value again is harmless.
+            assert(zcu.sema.active);
+            zcu.setFileRootType(file_index, ty);
+            return;
+        },
         .wip => |wip| wip,
     };
     errdefer wip.cancel(ip, pt.tid);
@@ -1100,10 +1213,19 @@ pub fn ensureMemoizedStateUpToDate(
 
     const unit: AnalUnit = .wrap(.{ .memoized_state = stage });
 
-    assert(!zcu.analysis_in_progress.contains(unit));
+    assert(!Zcu.SemaParallel.onMyStack(pt, unit));
 
+    var begin = try Zcu.SemaParallel.beginUnit(pt, unit);
+    switch (begin.result) {
+        .settled_ok => return,
+        .settled_failed => return error.AnalysisFail,
+        .check => {},
+    }
     const was_outdated = zcu.clearOutdatedState(unit);
-    const prev_failed = zcu.failed_analysis.contains(unit) or zcu.transitive_failed_analysis.contains(unit);
+    try begin.decide(was_outdated);
+    var unit_failed = true;
+    defer begin.end(unit_failed);
+    const prev_failed = Zcu.SemaParallel.unitFailed(zcu, unit);
 
     if (was_outdated) {
         zcu.resetUnit(unit);
@@ -1116,7 +1238,10 @@ pub fn ensureMemoizedStateUpToDate(
             .va_list => .VaList,
             .assembly => .assembly,
         };
-        if (zcu.std_lang_decl_values.get(to_check) != .none) return;
+        if (zcu.std_lang_decl_values.get(to_check) != .none) {
+            unit_failed = false;
+            return;
+        }
     }
 
     if (zcu.comp.debugIncremental()) {
@@ -1128,7 +1253,7 @@ pub fn ensureMemoizedStateUpToDate(
     const any_changed: bool, const new_failed: bool = if (pt.analyzeMemoizedState(stage, reason)) |any_changed|
         .{ any_changed or prev_failed, false }
     else |err| switch (err) {
-        error.AlreadyReported => .{ !prev_failed, true },
+        error.AlreadyReported => .{ Zcu.SemaParallel.failureInvalidates(pt, prev_failed), true },
         error.OutOfMemory => {
             // TODO: same as for `ensureComptimeUnitUpToDate` etc
             return error.OutOfMemory;
@@ -1138,6 +1263,7 @@ pub fn ensureMemoizedStateUpToDate(
         error.ComptimeBreak => unreachable,
     };
 
+    unit_failed = new_failed;
     if (was_outdated) {
         const dependee: InternPool.Dependee = .{ .memoized_state = stage };
         if (any_changed) {
@@ -1167,8 +1293,8 @@ fn analyzeMemoizedState(
 
     const unit: AnalUnit = .wrap(.{ .memoized_state = stage });
 
-    try zcu.analysis_in_progress.putNoClobber(gpa, unit, reason);
-    defer assert(zcu.analysis_in_progress.swapRemove(unit));
+    try Zcu.SemaParallel.enterUnit(pt, unit, reason);
+    defer Zcu.SemaParallel.leaveUnit(pt, unit);
 
     var analysis_arena: std.heap.ArenaAllocator = .init(gpa);
     defer analysis_arena.deinit();
@@ -1202,7 +1328,14 @@ pub fn ensureComptimeUnitUpToDate(pt: Zcu.PerThread, cu_id: InternPool.ComptimeU
 
     const anal_unit: AnalUnit = .wrap(.{ .@"comptime" = cu_id });
 
-    assert(!zcu.analysis_in_progress.contains(anal_unit));
+    assert(!Zcu.SemaParallel.onMyStack(pt, anal_unit));
+
+    var begin = try Zcu.SemaParallel.beginUnit(pt, anal_unit);
+    switch (begin.result) {
+        .settled_ok => return,
+        .settled_failed => return error.AnalysisFail,
+        .check => {},
+    }
 
     // Determine whether or not this `ComptimeUnit` is outdated. For this kind of `AnalUnit`, that's
     // the only indicator as to whether or not analysis is required; when a `ComptimeUnit` is first
@@ -1214,13 +1347,16 @@ pub fn ensureComptimeUnitUpToDate(pt: Zcu.PerThread, cu_id: InternPool.ComptimeU
     // carefully choosing which units to re-analyze. See `Zcu.findOutdatedToAnalyze`.
 
     const was_outdated = zcu.clearOutdatedState(anal_unit);
+    try begin.decide(was_outdated);
+    var unit_failed = true;
+    defer begin.end(unit_failed);
 
     if (was_outdated) {
         zcu.resetUnit(anal_unit);
     } else {
         // We can trust the current information about this unit.
-        if (zcu.failed_analysis.contains(anal_unit)) return error.AnalysisFail;
-        if (zcu.transitive_failed_analysis.contains(anal_unit)) return error.AnalysisFail;
+        if (Zcu.SemaParallel.unitFailed(zcu, anal_unit)) return error.AnalysisFail;
+        unit_failed = false;
         return;
     }
 
@@ -1231,12 +1367,13 @@ pub fn ensureComptimeUnitUpToDate(pt: Zcu.PerThread, cu_id: InternPool.ComptimeU
     }
 
     const unit_tracking = zcu.trackUnitSema(
+        pt.tid,
         "comptime",
         zcu.intern_pool.getComptimeUnit(cu_id).zir_index,
     );
     defer unit_tracking.end(zcu);
 
-    return pt.analyzeComptimeUnit(cu_id) catch |err| switch (err) {
+    pt.analyzeComptimeUnit(cu_id) catch |err| switch (err) {
         error.AlreadyReported => return error.AnalysisFail,
         error.OutOfMemory => {
             // TODO: it's unclear how to gracefully handle this.
@@ -1251,6 +1388,7 @@ pub fn ensureComptimeUnitUpToDate(pt: Zcu.PerThread, cu_id: InternPool.ComptimeU
         error.ComptimeReturn => unreachable,
         error.ComptimeBreak => unreachable,
     };
+    unit_failed = false;
 }
 
 /// Re-analyzes a `ComptimeUnit`. The unit has already been determined to be out-of-date, and old
@@ -1273,6 +1411,8 @@ fn analyzeComptimeUnit(pt: Zcu.PerThread, cu_id: InternPool.ComptimeUnit.Id) Zcu
     tracy_trace.addTextFmt("cu_id={d}", .{cu_id});
 
     const inst_resolved = comptime_unit.zir_index.resolveFull(ip) orelse {
+        Zcu.SemaParallel.lockSide(zcu);
+        defer Zcu.SemaParallel.unlockSide(zcu);
         try zcu.transitive_failed_analysis.putNoClobber(
             gpa,
             anal_unit,
@@ -1283,8 +1423,8 @@ fn analyzeComptimeUnit(pt: Zcu.PerThread, cu_id: InternPool.ComptimeUnit.Id) Zcu
     const file = zcu.fileByIndex(inst_resolved.file);
     const zir = file.zir.?;
 
-    try zcu.analysis_in_progress.putNoClobber(gpa, anal_unit, null);
-    defer assert(zcu.analysis_in_progress.swapRemove(anal_unit));
+    try Zcu.SemaParallel.enterUnit(pt, anal_unit, null);
+    defer Zcu.SemaParallel.leaveUnit(pt, anal_unit);
 
     var analysis_arena: std.heap.ArenaAllocator = .init(gpa);
     defer analysis_arena.deinit();
@@ -1369,8 +1509,15 @@ pub fn ensureTypeLayoutUpToDate(
 
     const anal_unit: AnalUnit = .wrap(.{ .type_layout = ty.toIntern() });
 
-    assert(!zcu.analysis_in_progress.contains(anal_unit));
+    assert(!Zcu.SemaParallel.onMyStack(pt, anal_unit));
 
+    var begin = try Zcu.SemaParallel.beginUnit(pt, anal_unit);
+    switch (begin.result) {
+        .settled_ok => return,
+        .settled_failed => return error.AnalysisFail,
+        .check => {},
+    }
+    errdefer begin.abandon();
     const was_outdated: bool = outdated: {
         if (zcu.clearOutdatedState(anal_unit)) break :outdated true;
         if (ip.setWantTypeLayout(comp.io, ty.toIntern())) {
@@ -1383,11 +1530,15 @@ pub fn ensureTypeLayoutUpToDate(
                 try zcu.outdated_ready.other.ensureUnusedCapacity(gpa, 1);
                 zcu.outdated.putAssumeCapacityNoClobber(.wrap(.{ .struct_defaults = ty.toIntern() }), 0);
                 zcu.outdated_ready.other.putAssumeCapacityNoClobber(.wrap(.{ .struct_defaults = ty.toIntern() }), {});
+                Zcu.SemaParallel.noteQueued(zcu, .wrap(.{ .struct_defaults = ty.toIntern() }));
             }
             break :outdated true;
         }
         break :outdated false;
     };
+    try begin.decide(was_outdated);
+    var unit_failed = true;
+    defer begin.end(unit_failed);
 
     if (was_outdated) {
         zcu.resetUnit(anal_unit);
@@ -1396,8 +1547,8 @@ pub fn ensureTypeLayoutUpToDate(
         try zcu.markDependeeOutdated(.marked_po, .{ .type_layout = ty.toIntern() });
     } else {
         // We can trust the current information about this unit.
-        if (zcu.failed_analysis.contains(anal_unit)) return error.AnalysisFail;
-        if (zcu.transitive_failed_analysis.contains(anal_unit)) return error.AnalysisFail;
+        if (Zcu.SemaParallel.unitFailed(zcu, anal_unit)) return error.AnalysisFail;
+        unit_failed = false;
         return;
     }
 
@@ -1407,11 +1558,11 @@ pub fn ensureTypeLayoutUpToDate(
         info.deps.clearRetainingCapacity();
     }
 
-    const unit_tracking = zcu.trackUnitSema(ty.containerTypeName(ip).fqn.toSlice(ip), null);
+    const unit_tracking = zcu.trackUnitSema(pt.tid, ty.containerTypeName(ip).fqn.toSlice(ip), null);
     defer unit_tracking.end(zcu);
 
-    try zcu.analysis_in_progress.put(gpa, anal_unit, reason);
-    defer assert(zcu.analysis_in_progress.swapRemove(anal_unit));
+    try Zcu.SemaParallel.enterUnit(pt, anal_unit, reason);
+    defer Zcu.SemaParallel.leaveUnit(pt, anal_unit);
 
     var analysis_arena: std.heap.ArenaAllocator = .init(gpa);
     defer analysis_arena.deinit();
@@ -1460,13 +1611,17 @@ pub fn ensureTypeLayoutUpToDate(
 
     // We don't need to `markDependeeOutdated`/`markPoDependeeUpToDate` here, because we already
     // marked the layout as outdated at the top of this function. However, we do need to tell the
-    // debug info logic in the backend about this type.
-    comp.link_prog_node.increaseEstimatedTotalItems(1);
-    try comp.link_queue.enqueueZcu(comp, pt.tid, .{ .debug_update_container_type = .{
-        .ty = ty.toIntern(),
-        .success = !new_failed,
-    } });
+    // debug info logic in the backend about this type. A unit that will be retried in the serial
+    // tail (#4) tells it on the retry instead.
+    if (!Zcu.SemaParallel.isDeferring(pt)) {
+        comp.link_prog_node.increaseEstimatedTotalItems(1);
+        try comp.link_queue.enqueueZcu(comp, pt.tid, .{ .debug_update_container_type = .{
+            .ty = ty.toIntern(),
+            .success = !new_failed,
+        } });
+    }
 
+    unit_failed = new_failed;
     if (new_failed) return error.AnalysisFail;
 }
 
@@ -1491,8 +1646,14 @@ pub fn ensureStructDefaultsUpToDate(
 
     const anal_unit: AnalUnit = .wrap(.{ .struct_defaults = ty.toIntern() });
 
-    assert(!zcu.analysis_in_progress.contains(anal_unit));
+    assert(!Zcu.SemaParallel.onMyStack(pt, anal_unit));
 
+    var begin = try Zcu.SemaParallel.beginUnit(pt, anal_unit);
+    switch (begin.result) {
+        .settled_ok => return,
+        .settled_failed => return error.AnalysisFail,
+        .check => {},
+    }
     const was_outdated: bool = outdated: {
         if (zcu.clearOutdatedState(anal_unit)) break :outdated true;
         // The type layout should already be marked as "wanted" by this point, because a struct's
@@ -1500,6 +1661,9 @@ pub fn ensureStructDefaultsUpToDate(
         assert(!ip.setWantTypeLayout(comp.io, ty.toIntern()));
         break :outdated false;
     };
+    try begin.decide(was_outdated);
+    var unit_failed = true;
+    defer begin.end(unit_failed);
 
     if (was_outdated) {
         zcu.resetUnit(anal_unit);
@@ -1508,8 +1672,8 @@ pub fn ensureStructDefaultsUpToDate(
         try zcu.markDependeeOutdated(.marked_po, .{ .struct_defaults = ty.toIntern() });
     } else {
         // We can trust the current information about this unit.
-        if (zcu.failed_analysis.contains(anal_unit)) return error.AnalysisFail;
-        if (zcu.transitive_failed_analysis.contains(anal_unit)) return error.AnalysisFail;
+        if (Zcu.SemaParallel.unitFailed(zcu, anal_unit)) return error.AnalysisFail;
+        unit_failed = false;
         return;
     }
 
@@ -1519,11 +1683,11 @@ pub fn ensureStructDefaultsUpToDate(
         info.deps.clearRetainingCapacity();
     }
 
-    const unit_tracking = zcu.trackUnitSema(ty.containerTypeName(ip).fqn.toSlice(ip), null);
+    const unit_tracking = zcu.trackUnitSema(pt.tid, ty.containerTypeName(ip).fqn.toSlice(ip), null);
     defer unit_tracking.end(zcu);
 
-    try zcu.analysis_in_progress.put(gpa, anal_unit, reason);
-    defer assert(zcu.analysis_in_progress.swapRemove(anal_unit));
+    try Zcu.SemaParallel.enterUnit(pt, anal_unit, reason);
+    defer Zcu.SemaParallel.leaveUnit(pt, anal_unit);
 
     var analysis_arena: std.heap.ArenaAllocator = .init(gpa);
     defer analysis_arena.deinit();
@@ -1567,6 +1731,7 @@ pub fn ensureStructDefaultsUpToDate(
     // We don't need to `markDependeeOutdated`/`markPoDependeeUpToDate` here, because we already
     // marked the struct defaults as outdated at the top of this function.
 
+    unit_failed = new_failed;
     if (new_failed) return error.AnalysisFail;
 }
 
@@ -1584,11 +1749,17 @@ pub fn ensureNavValUpToDate(
     const ip = &zcu.intern_pool;
 
     const anal_unit: AnalUnit = .wrap(.{ .nav_val = nav_id });
-    const nav = ip.getNav(nav_id);
 
-    assert(!zcu.analysis_in_progress.contains(anal_unit));
+    assert(!Zcu.SemaParallel.onMyStack(pt, anal_unit));
 
     try zcu.ensureNavValAnalysisQueued(nav_id);
+
+    var begin = try Zcu.SemaParallel.beginUnit(pt, anal_unit);
+    switch (begin.result) {
+        .settled_ok => return,
+        .settled_failed => return error.AnalysisFail,
+        .check => {},
+    }
 
     // Note that if the unit is PO, we pessimistically assume that it *does* require re-analysis, to
     // ensure that the unit is definitely up-to-date when this function returns. This mechanism could
@@ -1596,9 +1767,12 @@ pub fn ensureNavValUpToDate(
     // carefully choosing which units to re-analyze. See `Zcu.findOutdatedToAnalyze`.
 
     const was_outdated = zcu.clearOutdatedState(anal_unit);
+    try begin.decide(was_outdated);
+    var unit_failed = true;
+    defer begin.end(unit_failed);
+    const nav = ip.getNav(nav_id);
 
-    const prev_failed = zcu.failed_analysis.contains(anal_unit) or
-        zcu.transitive_failed_analysis.contains(anal_unit);
+    const prev_failed = Zcu.SemaParallel.unitFailed(zcu, anal_unit);
 
     if (was_outdated) {
         zcu.resetUnit(anal_unit);
@@ -1606,6 +1780,7 @@ pub fn ensureNavValUpToDate(
         // We can trust the current information about this unit.
         if (prev_failed) return error.AnalysisFail;
         assert(nav.resolved.?.value != .none);
+        unit_failed = false;
         return;
     }
 
@@ -1615,7 +1790,7 @@ pub fn ensureNavValUpToDate(
         info.deps.clearRetainingCapacity();
     }
 
-    const unit_tracking = zcu.trackUnitSema(nav.fqn.toSlice(ip), nav.srcInst(ip));
+    const unit_tracking = zcu.trackUnitSema(pt.tid, nav.fqn.toSlice(ip), nav.srcInst(ip));
     defer unit_tracking.end(zcu);
 
     const invalidate_value: bool, const new_failed: bool = if (pt.analyzeNavVal(nav_id, reason)) |result| res: {
@@ -1625,7 +1800,7 @@ pub fn ensureNavValUpToDate(
             false,
         };
     } else |err| switch (err) {
-        error.AlreadyReported => .{ !prev_failed, true },
+        error.AlreadyReported => .{ Zcu.SemaParallel.failureInvalidates(pt, prev_failed), true },
         error.OutOfMemory => {
             // TODO: it's unclear how to gracefully handle this.
             // To report the error cleanly, we need to add a message to `failed_analysis` and a
@@ -1640,6 +1815,7 @@ pub fn ensureNavValUpToDate(
         error.ComptimeBreak => unreachable,
     };
 
+    unit_failed = new_failed;
     if (was_outdated) {
         const dependee: InternPool.Dependee = .{ .nav_val = nav_id };
         if (invalidate_value) {
@@ -1679,6 +1855,8 @@ fn analyzeNavVal(
     tracy_trace.addTextFmt("nav_id={d}", .{nav_id});
 
     const inst_resolved = old_nav.analysis.?.zir_index.resolveFull(ip) orelse {
+        Zcu.SemaParallel.lockSide(zcu);
+        defer Zcu.SemaParallel.unlockSide(zcu);
         try zcu.transitive_failed_analysis.putNoClobber(
             gpa,
             anal_unit,
@@ -1690,8 +1868,8 @@ fn analyzeNavVal(
     const zir = file.zir.?;
     const zir_decl = zir.getDeclaration(inst_resolved.inst);
 
-    try zcu.analysis_in_progress.putNoClobber(gpa, anal_unit, reason);
-    defer assert(zcu.analysis_in_progress.swapRemove(anal_unit));
+    try Zcu.SemaParallel.enterUnit(pt, anal_unit, reason);
+    defer Zcu.SemaParallel.leaveUnit(pt, anal_unit);
 
     var analysis_arena: std.heap.ArenaAllocator = .init(gpa);
     defer analysis_arena.deinit();
@@ -1882,13 +2060,19 @@ fn analyzeNavVal(
     // was last update to be lost; therefore, if the `nav_ty` is currently out of date, it would
     // incorrectly think it was unchanged when eventually analyzed. To avoid this, we need to detect
     // that case and invalidate the dependee right now.
-    if (zcu.clearOutdatedState(.wrap(.{ .nav_ty = nav_id }))) {
+    //
+    // With analysis threads (#7), this thread takes the type unit's claim here, unless another
+    // thread already owns it; that thread will wait for this value and then finish the type.
+    const implicit_type_claim = try Zcu.SemaParallel.claimImplicit(pt, .wrap(.{ .nav_ty = nav_id }));
+    defer if (implicit_type_claim) Zcu.SemaParallel.endUnit(pt, .wrap(.{ .nav_ty = nav_id }), false);
+    if (implicit_type_claim) {
         assert(zir_decl.type_body == null); // otherwise we already resolved it with `Sema.ensureNavResolved`
         const type_unit: AnalUnit = .wrap(.{ .nav_ty = nav_id });
-        const prev_type_failed = zcu.failed_analysis.contains(type_unit) or
-            zcu.transitive_failed_analysis.contains(type_unit);
+        const prev_type_failed = Zcu.SemaParallel.unitFailed(zcu, type_unit);
         zcu.resetUnit(type_unit);
-        try pt.addDependency(type_unit, .{ .nav_val = nav_id }); // inferred type depends on the value (that's us!)
+        // The inferred type depends on the value (that's us!). `type_unit` is not on the stack, so with
+        // analysis threads this is written at once, not buffered until a unit ends.
+        try pt.addDependency(type_unit, .{ .nav_val = nav_id });
         if (comp.debugIncremental()) {
             const info = try zcu.incremental_debug_state.getUnitInfo(gpa, type_unit);
             info.last_update_gen = zcu.generation;
@@ -1925,12 +2109,12 @@ fn analyzeNavVal(
 
     try sema.flushExports();
 
-    if (queue_linker_work) {
+    if (queue_linker_work and !Zcu.SemaParallel.isDeferring(pt)) {
         comp.link_prog_node.increaseEstimatedTotalItems(1);
         try comp.link_queue.enqueueZcu(comp, pt.tid, .{ .link_nav = nav_id });
     }
 
-    if (comp.config.is_test and zcu.test_functions.contains(nav_id)) {
+    if (comp.config.is_test and Zcu.SemaParallel.isTestFunction(zcu, nav_id)) {
         // We just analyzed a test function's "value" (essentially its signature); now we need to
         // implicitly reference the function *body*. `Zcu.resolveReferences` knows about this rule,
         // so we don't need to mark an explicit reference, but we do need to make sure that the test
@@ -1956,11 +2140,17 @@ pub fn ensureNavTypeUpToDate(
     const ip = &zcu.intern_pool;
 
     const anal_unit: AnalUnit = .wrap(.{ .nav_ty = nav_id });
-    const nav = ip.getNav(nav_id);
 
-    assert(!zcu.analysis_in_progress.contains(anal_unit));
+    assert(!Zcu.SemaParallel.onMyStack(pt, anal_unit));
 
     try zcu.ensureNavValAnalysisQueued(nav_id);
+
+    var begin = try Zcu.SemaParallel.beginUnit(pt, anal_unit);
+    switch (begin.result) {
+        .settled_ok => return,
+        .settled_failed => return error.AnalysisFail,
+        .check => {},
+    }
 
     // Note that if the unit is PO, we pessimistically assume that it *does* require re-analysis, to
     // ensure that the unit is definitely up-to-date when this function returns. This mechanism could
@@ -1968,16 +2158,23 @@ pub fn ensureNavTypeUpToDate(
     // carefully choosing which units to re-analyze. See `Zcu.findOutdatedToAnalyze`.
 
     const was_outdated = zcu.clearOutdatedState(anal_unit);
+    // Read this before `decide` releases the claim lock. Afterwards another thread which is analyzing
+    // the value sees that this thread owns the type, leaves it alone, and overwrites the `Nav`; the
+    // comparison with last update's type would then compare the new type with itself (issue #10).
+    const nav = ip.getNav(nav_id);
+    try begin.decide(was_outdated);
+    var unit_failed = true;
+    defer begin.end(unit_failed);
 
-    const prev_failed = zcu.failed_analysis.contains(anal_unit) or
-        zcu.transitive_failed_analysis.contains(anal_unit);
+    const prev_failed = Zcu.SemaParallel.unitFailed(zcu, anal_unit);
 
     if (was_outdated) {
         zcu.resetUnit(anal_unit);
     } else {
         // We can trust the current information about this unit.
         if (prev_failed) return error.AnalysisFail;
-        assert(nav.resolved != null);
+        assert(ip.getNav(nav_id).resolved != null);
+        unit_failed = false;
         return;
     }
 
@@ -1987,17 +2184,17 @@ pub fn ensureNavTypeUpToDate(
         info.deps.clearRetainingCapacity();
     }
 
-    const unit_tracking = zcu.trackUnitSema(nav.fqn.toSlice(ip), nav.srcInst(ip));
+    const unit_tracking = zcu.trackUnitSema(pt.tid, nav.fqn.toSlice(ip), nav.srcInst(ip));
     defer unit_tracking.end(zcu);
 
-    const invalidate_type: bool, const new_failed: bool = if (pt.analyzeNavType(nav_id, reason)) |result| res: {
+    const invalidate_type: bool, const new_failed: bool = if (pt.analyzeNavType(nav_id, nav, reason)) |result| res: {
         break :res .{
             // If the unit has gone from failed to success, we still need to invalidate the dependencies.
             result.type_changed or prev_failed,
             false,
         };
     } else |err| switch (err) {
-        error.AlreadyReported => .{ !prev_failed, true },
+        error.AlreadyReported => .{ Zcu.SemaParallel.failureInvalidates(pt, prev_failed), true },
         error.OutOfMemory => {
             // TODO: it's unclear how to gracefully handle this.
             // To report the error cleanly, we need to add a message to `failed_analysis` and a
@@ -2012,6 +2209,7 @@ pub fn ensureNavTypeUpToDate(
         error.ComptimeBreak => unreachable,
     };
 
+    unit_failed = new_failed;
     if (was_outdated) {
         const dependee: InternPool.Dependee = .{ .nav_ty = nav_id };
         if (invalidate_type) {
@@ -2032,6 +2230,8 @@ pub fn ensureNavTypeUpToDate(
 fn analyzeNavType(
     pt: Zcu.PerThread,
     nav_id: InternPool.Nav.Index,
+    /// The state of the `Nav` before this unit was claimed.
+    old_nav: InternPool.Nav,
     reason: ?*const Zcu.DependencyReason,
 ) Zcu.CompileError!struct { type_changed: bool } {
     const zcu = pt.zcu;
@@ -2041,7 +2241,6 @@ fn analyzeNavType(
     const ip = &zcu.intern_pool;
 
     const anal_unit: AnalUnit = .wrap(.{ .nav_ty = nav_id });
-    const old_nav = ip.getNav(nav_id);
 
     log.debug("analyzeNavType {f}", .{zcu.fmtAnalUnit(anal_unit)});
 
@@ -2051,6 +2250,8 @@ fn analyzeNavType(
     tracy_trace.addTextFmt("nav_id={d}", .{nav_id});
 
     const inst_resolved = old_nav.analysis.?.zir_index.resolveFull(ip) orelse {
+        Zcu.SemaParallel.lockSide(zcu);
+        defer Zcu.SemaParallel.unlockSide(zcu);
         try zcu.transitive_failed_analysis.putNoClobber(
             gpa,
             anal_unit,
@@ -2061,8 +2262,8 @@ fn analyzeNavType(
     const file = zcu.fileByIndex(inst_resolved.file);
     const zir = file.zir.?;
 
-    try zcu.analysis_in_progress.putNoClobber(gpa, anal_unit, reason);
-    defer assert(zcu.analysis_in_progress.swapRemove(anal_unit));
+    try Zcu.SemaParallel.enterUnit(pt, anal_unit, reason);
+    defer Zcu.SemaParallel.leaveUnit(pt, anal_unit);
 
     const zir_decl = zir.getDeclaration(inst_resolved.inst);
 
@@ -2206,22 +2407,32 @@ pub fn ensureFuncBodyUpToDate(
 
     const anal_unit: AnalUnit = .wrap(.{ .func = func_index });
 
-    assert(!zcu.analysis_in_progress.contains(anal_unit));
+    assert(!Zcu.SemaParallel.onMyStack(pt, anal_unit));
 
     const func = zcu.funcInfo(func_index);
 
     assert(func.ty == func.uncoerced_ty); // analyze the body of the original function, not a coerced one
 
+    var begin = try Zcu.SemaParallel.beginUnit(pt, anal_unit);
+    switch (begin.result) {
+        .settled_ok => return,
+        .settled_failed => return error.AnalysisFail,
+        .check => {},
+    }
     const was_outdated = zcu.clearOutdatedState(anal_unit) or
         ip.setWantRuntimeFnAnalysis(zcu.comp.io, func_index);
+    try begin.decide(was_outdated);
+    var unit_failed = true;
+    defer begin.end(unit_failed);
 
-    const prev_failed = zcu.failed_analysis.contains(anal_unit) or zcu.transitive_failed_analysis.contains(anal_unit);
+    const prev_failed = Zcu.SemaParallel.unitFailed(zcu, anal_unit);
 
     if (was_outdated) {
         zcu.resetUnit(anal_unit);
     } else {
         // We can trust the current information about this function.
         if (prev_failed) return error.AnalysisFail;
+        unit_failed = false;
         return;
     }
 
@@ -2233,6 +2444,7 @@ pub fn ensureFuncBodyUpToDate(
 
     const owner_nav = ip.getNav(func.owner_nav);
     const unit_tracking = zcu.trackUnitSema(
+        pt.tid,
         owner_nav.fqn.toSlice(ip),
         owner_nav.srcInst(ip),
     );
@@ -2244,7 +2456,7 @@ pub fn ensureFuncBodyUpToDate(
         // We consider the IES to be outdated if the function previously succeeded analysis; in this case,
         // we need to re-analyze dependants to ensure they hit a transitive error here, rather than reporting
         // a different error later (which may now be invalid).
-        error.AlreadyReported => .{ !prev_failed, true },
+        error.AlreadyReported => .{ Zcu.SemaParallel.failureInvalidates(pt, prev_failed), true },
         error.OutOfMemory => {
             // TODO: it's unclear how to gracefully handle this.
             // To report the error cleanly, we need to add a message to `failed_analysis` and a
@@ -2257,6 +2469,7 @@ pub fn ensureFuncBodyUpToDate(
         error.Canceled => |e| return e,
     };
 
+    unit_failed = new_failed;
     if (was_outdated) {
         if (ies_outdated) {
             try zcu.markDependeeOutdated(.marked_po, .{ .func_ies = func_index });
@@ -2306,7 +2519,7 @@ fn analyzeFuncBody(
     const dump_air = build_options.enable_debug_extensions and comp.verbose_air;
     const dump_llvm_ir = build_options.enable_debug_extensions and (comp.verbose_llvm_ir != null or comp.verbose_llvm_bc != null);
 
-    if (comp.bin_file != null or zcu.llvm_object != null or dump_air or dump_llvm_ir) {
+    if (!Zcu.SemaParallel.isDeferring(pt) and (comp.bin_file != null or zcu.llvm_parts.len != 0 or dump_air or dump_llvm_ir)) {
         zcu.codegen_prog_node.increaseEstimatedTotalItems(1);
         comp.link_prog_node.increaseEstimatedTotalItems(1);
 
@@ -2863,6 +3076,8 @@ pub fn embedFile(
 ) EmbedFileError!Zcu.EmbedFile.Index {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
+    Zcu.SemaParallel.lockSide(zcu);
+    defer Zcu.SemaParallel.unlockSide(zcu);
 
     const opt_mod: ?*Module = m: {
         if (mem.eql(u8, import_string, "std")) break :m zcu.std_mod;
@@ -3062,6 +3277,7 @@ pub fn scanNamespace(
     tracy_trace.addTextFmt("type_ip_index={d}", .{namespace.owner_type});
 
     const tracked_unit = zcu.trackUnitSema(
+        pt.tid,
         Type.fromInterned(namespace.owner_type).containerTypeName(ip).fqn.toSlice(ip),
         null,
     );
@@ -3095,6 +3311,8 @@ pub fn scanNamespace(
         const zir_index = ip.getNav(nav).analysis.?.zir_index;
         existing_by_inst.putAssumeCapacityNoClobber(zir_index, .wrap(.{ .nav_val = nav }));
         // This test will be re-added to `test_functions` later on if it's still alive. Remove it for now.
+        Zcu.SemaParallel.lockSide(zcu);
+        defer Zcu.SemaParallel.unlockSide(zcu);
         _ = zcu.test_functions.swapRemove(nav);
     }
 
@@ -3248,6 +3466,8 @@ const ScanDeclIter = struct {
                         if (std.mem.find(u8, fqn_slice, test_filter) != null) break;
                     } else break :a false;
                 }
+                Zcu.SemaParallel.lockSide(zcu);
+                defer Zcu.SemaParallel.unlockSide(zcu);
                 try zcu.test_functions.put(gpa, nav, {});
                 break :a true;
             },
@@ -3290,11 +3510,13 @@ fn analyzeFuncBodyInner(
     const file = zcu.fileByIndex(decl_analysis.zir_index.resolveFile(ip));
     const zir = file.zir.?;
 
-    try zcu.analysis_in_progress.putNoClobber(gpa, anal_unit, reason);
-    defer assert(zcu.analysis_in_progress.swapRemove(anal_unit));
+    try Zcu.SemaParallel.enterUnit(pt, anal_unit, reason);
+    defer Zcu.SemaParallel.leaveUnit(pt, anal_unit);
 
     if (zcu.comp.time_report) |*tr| {
         if (func.generic_owner != .none) {
+            Zcu.SemaParallel.lockSide(zcu);
+            defer Zcu.SemaParallel.unlockSide(zcu);
             tr.stats.n_generic_instances += 1;
         }
     }
@@ -3641,6 +3863,20 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
 
     const unit_references = try zcu.resolveReferences();
 
+    // With `order_independent` (issue #5), exporters were added in thread order. Visit them in
+    // source order so that collision errors and the linker's export order are reproducible.
+    if (zcu.sema.order_independent) {
+        const ExporterOrder = struct {
+            zcu: *Zcu,
+            keys: []const AnalUnit,
+            pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+                return Zcu.SemaParallel.orderUnits(ctx.zcu, ctx.keys[a], ctx.keys[b]) == .lt;
+            }
+        };
+        zcu.single_exports.sort(ExporterOrder{ .zcu = zcu, .keys = zcu.single_exports.keys() });
+        zcu.multi_exports.sort(ExporterOrder{ .zcu = zcu, .keys = zcu.multi_exports.keys() });
+    }
+
     try alive_exports.ensureUnusedCapacity(gpa, zcu.single_exports.count());
     for (zcu.single_exports.keys(), zcu.single_exports.values()) |exporter, export_idx| {
         if (!unit_references.contains(exporter)) continue;
@@ -3696,8 +3932,8 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     // implementations would have to handle that case. This early return avoids that.
     if (zcu.comp.anyErrors()) return;
 
-    if (zcu.llvm_object) |llvm_object| {
-        llvm_object.updateExports(alive_exports.items) catch |err| switch (err) {
+    if (zcu.llvm_parts.len != 0) {
+        Zcu.LlvmParts.updateExports(pt, alive_exports.items) catch |err| switch (err) {
             else => |e| return e,
             error.AlreadyReported => {},
         };
@@ -4370,7 +4606,14 @@ pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace
     const ip = &zcu.intern_pool;
     const namespace = zcu.namespacePtr(namespace_index);
 
-    if (namespace.generation == zcu.generation) return;
+    // Several threads can find the same outdated namespace; one scans, the others wait (#10).
+    if (@atomicLoad(u32, &namespace.generation, .acquire) == zcu.generation) return;
+    const old_generation = switch (Zcu.SemaParallel.beginScan(zcu, &namespace.generation)) {
+        .up_to_date => return,
+        .mine => |old| old,
+    };
+    var new_generation = old_generation;
+    defer Zcu.SemaParallel.endScan(zcu, &namespace.generation, new_generation);
 
     const Container = enum { @"struct", @"union", @"enum", @"opaque" };
     const container: Container, const full_key = switch (ip.indexToKey(namespace.owner_type)) {
@@ -4384,7 +4627,7 @@ pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace
     const key = switch (full_key) {
         .reified, .generated_union_tag => {
             // Namespace always empty, so up-to-date.
-            namespace.generation = zcu.generation;
+            new_generation = zcu.generation;
             return;
         },
         .declared => |d| d,
@@ -4404,7 +4647,7 @@ pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace
     };
 
     try pt.scanNamespace(namespace_index, decls);
-    namespace.generation = zcu.generation;
+    new_generation = zcu.generation;
 }
 
 pub fn uavValue(pt: Zcu.PerThread, val: Value) Zcu.SemaError!Value {
@@ -4428,6 +4671,19 @@ pub fn uavValue(pt: Zcu.PerThread, val: Value) Zcu.SemaError!Value {
 }
 
 pub fn addDependency(pt: Zcu.PerThread, unit: AnalUnit, dependee: InternPool.Dependee) Allocator.Error!void {
+    const zcu = pt.zcu;
+    if (!zcu.comp.config.incremental) return; // dependencies are only used by later updates
+    if (Zcu.SemaParallel.pendingFor(zcu, unit)) |pending| {
+        return pending.deps.append(zcu.comp.gpa, .{ .unit = unit, .dependee = dependee });
+    }
+    // The dependency lists are global. While analysis threads run they share the side lock
+    // with `resetUnit`, which removes from the same lists.
+    Zcu.SemaParallel.lockSide(zcu);
+    defer Zcu.SemaParallel.unlockSide(zcu);
+    return pt.addDependencyInner(unit, dependee);
+}
+/// Assumes that the side lock is held if analysis threads run.
+pub fn addDependencyInner(pt: Zcu.PerThread, unit: AnalUnit, dependee: InternPool.Dependee) Allocator.Error!void {
     const zcu = pt.zcu;
     const gpa = zcu.comp.gpa;
     try zcu.intern_pool.addDependency(gpa, unit, dependee);
@@ -4567,9 +4823,10 @@ fn runCodegenInner(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) e
     // The LLVM backend is special, because we only need to do codegen. There is no equivalent to the
     // "emit" step because LLVM does not support incremental linking. Our linker (LLD or self-hosted)
     // will just see the ZCU object file which LLVM ultimately emits.
-    if (zcu.llvm_object) |llvm_object| {
-        assert(zcu.pending_codegen_jobs.load(.monotonic) == 2); // only one codegen at a time (but the value is 2 because 1 is the base)
-        try llvm_object.updateFunc(pt, func_index, air, &liveness);
+    if (zcu.llvm_parts.len != 0) {
+        // With one part, only one codegen at a time (but the value is 2 because 1 is the base).
+        assert(zcu.llvm_parts.len > 1 or zcu.pending_codegen_jobs.load(.monotonic) == 2);
+        try Zcu.LlvmParts.updateFunc(pt, func_index, air, &liveness);
         return error.BackendDoesNotProduceMir;
     }
 

@@ -2727,8 +2727,12 @@ pub fn failWithOwnedErrorMsg(sema: *Sema, block: ?*Block, err_msg: *Zcu.ErrorMsg
 
     err_msg.reference_trace_root = sema.owner.toOptional();
 
-    try zcu.failed_analysis.putNoClobber(gpa, sema.owner, err_msg);
-    assert(!zcu.transitive_failed_analysis.contains(sema.owner));
+    {
+        Zcu.SemaParallel.lockSide(zcu);
+        defer Zcu.SemaParallel.unlockSide(zcu);
+        try zcu.failed_analysis.putNoClobber(gpa, sema.owner, err_msg);
+        assert(!zcu.transitive_failed_analysis.contains(sema.owner));
+    }
 
     sema.err = err_msg;
     return error.AlreadyReported;
@@ -5068,6 +5072,8 @@ fn zirCompileLog(
 
     const line_data = try zcu.intern_pool.getOrPutString(gpa, io, pt.tid, aw.written(), .no_embedded_nulls);
 
+    Zcu.SemaParallel.lockSide(zcu);
+    defer Zcu.SemaParallel.unlockSide(zcu);
     const line_idx: Zcu.CompileLogLine.Index = if (zcu.free_compile_log_lines.pop()) |idx| idx: {
         zcu.compile_log_lines.items[@backingInt(idx)] = .{
             .next = .none,
@@ -7049,7 +7055,14 @@ fn analyzeCall(
                 .inferred_error_set = fn_zir_info.inferred_error_set,
                 .generic_owner = func_val.?.toIntern(),
                 .comptime_args = comptime_args,
-                .anon_name_counter = &zcu.anon_name_counter,
+                .name_suffix = if (zcu.sema.order_independent) .{ .hash = try instanceIdentity(
+                    pt,
+                    func_val.?.toIntern(),
+                    comptime_args,
+                    runtime_param_tys.items,
+                    bare_ret_ty.toIntern(),
+                    .{ noalias_bits, func_ty_info.is_noinline, fn_zir_info.inferred_error_set },
+                ) } else .{ .counter = &zcu.anon_name_counter },
             });
             if (zcu.comp.debugIncremental()) {
                 const nav = ip.indexToKey(func_instance).func.owner_nav;
@@ -7061,6 +7074,12 @@ fn analyzeCall(
             // These guarantees are necessary for incremental compilation and parallel semantic analysis.
             // See: #22410
             zcu.funcInfo(func_instance).maxBranchQuota(ip, io, sema.branch_quota);
+            if (zcu.sema.order_independent) switch (sema.owner.unwrap()) {
+                .func => |caller| if (zcu.funcInfo(caller).generic_owner != .none) {
+                    try Zcu.SemaParallel.noteQuotaEdge(pt, caller, func_instance);
+                },
+                else => {},
+            };
 
             break :func .{ Air.internedToRef(func_instance), runtime_args.items };
         };
@@ -7145,6 +7164,8 @@ fn analyzeCall(
 
     if (zcu.comp.time_report) |*tr| {
         if (!block.isComptime()) {
+            Zcu.SemaParallel.lockSide(zcu);
+            defer Zcu.SemaParallel.unlockSide(zcu);
             tr.stats.n_inline_calls += 1;
         }
     }
@@ -7214,6 +7235,9 @@ fn analyzeCall(
         // since dependencies are not marked on callers. If we want to keep this around (we should
         // check that it's worthwhile first!), each memoized call needs an `AnalUnit`.
         if (zcu.comp.config.incremental) break :m false;
+        // A unit retried in the serial tail must record the references a memoized call made the
+        // first time; a memo hit records none (issue #4).
+        if (zcu.sema.in_serial_tail) break :m false;
         if (!block.isComptime()) break :m false;
         for (args) |a| {
             const val = sema.resolveValue(a).?;
@@ -7284,6 +7308,7 @@ fn analyzeCall(
     }
 
     const need_debug_scope = !block.isComptime() and !block.is_typeof and !block.ownerModule().strip;
+    const air_extra_start = sema.air_extra.items.len;
     const block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
     try sema.air_instructions.append(gpa, .{
         .tag = if (need_debug_scope) .dbg_inline_block else .block,
@@ -7413,6 +7438,20 @@ fn analyzeCall(
                 .branch_count = sema.branch_count - old_branch_count,
                 .branch_quota = sema.quota_request,
             } });
+        }
+        // The result is interned, so nothing refers to the AIR this call appended. Drop it: a memo
+        // hit appends none, and whether this call hits depends on the analysis order (issue #12).
+        if (zcu.sema.order_independent) {
+            // `@TypeOf` bodies inside the call are analyzed as runtime code, so they may have tracked
+            // allocations. The indices are about to be reused; forget what they meant.
+            for (@backingInt(block_inst)..sema.air_instructions.len) |i| {
+                const inst: Air.Inst.Index = @fromBackingInt(@intCast(i));
+                _ = sema.base_allocs.remove(inst);
+                _ = sema.maybe_comptime_allocs.remove(inst);
+                _ = sema.unresolved_inferred_allocs.swapRemove(inst);
+            }
+            sema.air_instructions.shrinkRetainingCapacity(@backingInt(block_inst));
+            sema.air_extra.shrinkRetainingCapacity(air_extra_start);
         }
     }
 
@@ -12976,7 +13015,12 @@ fn zirEmbedFile(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     };
     try sema.declareDependency(.{ .embed_file = ef_idx });
 
-    const result = ef_idx.get(zcu);
+    // A copy, made under the lock: `embedFile` on another analysis thread may move the table.
+    const result = result: {
+        Zcu.SemaParallel.lockSide(zcu);
+        defer Zcu.SemaParallel.unlockSide(zcu);
+        break :result ef_idx.get(zcu).*;
+    };
     if (result.val == .none) {
         return sema.fail(block, operand_src, "failed opening {q}: {t}", .{ name, result.err.? });
     }
@@ -19182,10 +19226,10 @@ fn structInitAnon(
     // similarities mean that other code should actually treat anon struct types and reified struct
     // types identically anyway, so sharing the representation makes everything simpler.
     const type_hash: u64 = hash: {
-        var hasher = std.hash.Wyhash.init(0);
-        hasher.update(std.mem.sliceAsBytes(types));
-        hasher.update(std.mem.sliceAsBytes(values_no_comptime));
-        hasher.update(std.mem.sliceAsBytes(names));
+        var hasher: TypeHasher = .init(pt);
+        try hasher.slice(types);
+        try hasher.slice(values_no_comptime);
+        try hasher.slice(names);
         break :hash hasher.final();
     };
     const tracked_inst = try block.trackZir(inst);
@@ -19199,7 +19243,19 @@ fn structInitAnon(
         .any_field_aligns = false,
         .packed_backing_int_type = .none,
     })) {
-        .existing => |ty| .fromInterned(ty),
+        .existing => |existing| ty: {
+            if (check_reified) {
+                const fields = try sema.arena.alloc(ReifiedField, types.len);
+                for (fields, names, types, values_no_comptime) |*field, name, field_ty, field_val| field.* = .{
+                    .name = name,
+                    .ty = field_ty,
+                    .value = field_val,
+                    .is_comptime = field_val != .none,
+                };
+                checkReified(zcu, existing, .{}, fields);
+            }
+            break :ty .fromInterned(existing);
+        },
         .wip => |wip| ty: {
             errdefer wip.cancel(ip, pt.tid);
             try sema.setTypeName(block, &wip, .anon, "struct", inst);
@@ -20338,11 +20394,12 @@ fn zirReifyStruct(
     var any_comptime_fields = false;
     var any_field_defaults = false;
     var any_field_aligns = false;
+    const check_fields = try sema.arena.alloc(ReifiedField, if (check_reified) fields_len else 0);
 
     // TODO: use a longer hash!
-    var hasher = std.hash.Wyhash.init(0);
-    std.hash.autoHash(&hasher, layout);
-    std.hash.autoHash(&hasher, backing_int_ty_val);
+    var hasher: TypeHasher = .init(pt);
+    try hasher.auto(layout);
+    try hasher.auto(backing_int_ty_val);
 
     const backing_int_ty: ?Type = if (backing_int_ty_val.optionalValue(zcu)) |backing| ty: {
         switch (layout) {
@@ -20353,7 +20410,7 @@ fn zirReifyStruct(
     } else null;
 
     // The field *type* array has already been deduplicated for us thanks to the InternPool!
-    std.hash.autoHash(&hasher, field_types_arr);
+    try hasher.auto(field_types_arr);
     // However, for field names and attributes, we need to actually iterate the individual fields,
     // because the presence of pointers (the `[]const u8` for the name and the `*const anyopaque`
     // for the default value) means that distinct interned values could ultimately result in the
@@ -20403,21 +20460,29 @@ fn zirReifyStruct(
             any_comptime_fields = true;
         }
 
+        var field_align: Alignment = .none;
         if (field_attr_align.optionalValue(zcu)) |align_val| {
             if (layout == .@"packed") {
                 return sema.fail(block, field_attrs_src, "packed struct fields cannot be aligned", .{});
             }
             // Trigger a compile error if the alignment is invalid.
-            _ = try sema.validateAlign(block, field_attrs_src, align_val.toUnsignedInt(zcu));
+            field_align = try sema.validateAlign(block, field_attrs_src, align_val.toUnsignedInt(zcu));
             any_field_aligns = true;
         }
 
-        std.hash.autoHash(&hasher, .{
+        try hasher.auto(.{
             field_name,
             field_attr_comptime,
             field_attr_align,
             field_default,
         });
+        if (check_reified) check_fields[field_idx] = .{
+            .name = field_name,
+            .ty = (try field_types_arr.elemValue(pt, field_idx)).toIntern(),
+            .value = field_default,
+            .alignment = field_align,
+            .is_comptime = field_attr_comptime.toBool(),
+        };
     }
 
     switch (try ip.getReifiedStructType(gpa, io, pt.tid, .{
@@ -20431,6 +20496,10 @@ fn zirReifyStruct(
         .packed_backing_int_type = if (backing_int_ty) |ty| ty.toIntern() else .none,
     })) {
         .existing => |ty| {
+            if (check_reified) checkReified(zcu, ty, .{
+                .layout = layout,
+                .backing_ty = if (backing_int_ty) |backing| backing.toIntern() else .none,
+            }, check_fields);
             try sema.addTypeReferenceEntry(src, .fromInterned(ty));
             // No need for `ensureNamespaceUpToDate` because this type's namespace is always empty.
             return .fromIntern(ty);
@@ -20619,11 +20688,12 @@ fn zirReifyUnion(
     // a hash representing the inputs for deduplication purposes.
 
     var any_field_aligns = false;
+    const check_fields = try sema.arena.alloc(ReifiedField, if (check_reified) fields_len else 0);
 
     // TODO: use a longer hash!
-    var hasher = std.hash.Wyhash.init(0);
-    std.hash.autoHash(&hasher, layout);
-    std.hash.autoHash(&hasher, arg_ty_val);
+    var hasher: TypeHasher = .init(pt);
+    try hasher.auto(layout);
+    try hasher.auto(arg_ty_val);
 
     const explicit_tag_ty: ?Type, const explicit_packed_backing_type: ?Type = ty: {
         const arg_ty = arg_ty_val.optionalValue(zcu) orelse break :ty .{ null, null };
@@ -20635,14 +20705,14 @@ fn zirReifyUnion(
     };
 
     // `field_types_arr` and `field_attrs_arr` are already deduplicated by the InternPool!
-    std.hash.autoHash(&hasher, field_types_arr);
-    std.hash.autoHash(&hasher, field_attrs_arr);
+    try hasher.auto(field_types_arr);
+    try hasher.auto(field_attrs_arr);
     // However, for field names, we need to iterate the individual fields, because the pointers (the
     // names are slices) mean that distinct values could ultimately result in the same union type.
     for (0..fields_len) |field_idx| {
         const field_name_val = try field_names_arr.elemValue(pt, field_idx);
         const field_name = try sema.sliceToIpString(block, field_names_src, field_name_val, .{ .simple = .union_field_names });
-        std.hash.autoHash(&hasher, field_name);
+        try hasher.auto(field_name);
 
         const field_attrs = try sema.interpretStdLangType(
             block,
@@ -20650,14 +20720,20 @@ fn zirReifyUnion(
             try field_attrs_arr.elemValue(pt, field_idx),
             std.lang.Type.Union.FieldAttributes,
         );
+        var field_align: Alignment = .none;
         if (field_attrs.@"align") |bytes| {
             if (layout == .@"packed") {
                 return sema.fail(block, field_attrs_src, "packed union fields cannot be aligned", .{});
             }
             // Trigger a compile error if the alignment is invalid.
-            _ = try sema.validateAlign(block, field_attrs_src, bytes);
+            field_align = try sema.validateAlign(block, field_attrs_src, bytes);
             any_field_aligns = true;
         }
+        if (check_reified) check_fields[field_idx] = .{
+            .name = field_name,
+            .ty = (try field_types_arr.elemValue(pt, field_idx)).toIntern(),
+            .alignment = field_align,
+        };
     }
 
     switch (try ip.getReifiedUnionType(gpa, io, pt.tid, .{
@@ -20675,6 +20751,10 @@ fn zirReifyUnion(
         .packed_backing_int_type = if (explicit_packed_backing_type) |ty| ty.toIntern() else .none,
     })) {
         .existing => |ty| {
+            if (check_reified) checkReified(zcu, ty, .{
+                .layout = layout,
+                .backing_ty = if (explicit_tag_ty orelse explicit_packed_backing_type) |arg_ty| arg_ty.toIntern() else .none,
+            }, check_fields);
             try sema.addTypeReferenceEntry(src, .fromInterned(ty));
             // No need for `ensureNamespaceUpToDate` because this type's namespace is always empty.
             return .fromIntern(ty);
@@ -20817,19 +20897,25 @@ fn zirReifyEnum(
     // As well as validation, we're going to gather some information about the fields, and construct
     // a hash representing the inputs for deduplication purposes.
 
+    const check_fields = try sema.arena.alloc(ReifiedField, if (check_reified) fields_len else 0);
+
     // TODO: use a longer hash!
-    var hasher = std.hash.Wyhash.init(0);
-    std.hash.autoHash(&hasher, tag_ty.toIntern());
-    std.hash.autoHash(&hasher, nonexhaustive);
-    std.hash.autoHash(&hasher, fields_len);
+    var hasher: TypeHasher = .init(pt);
+    try hasher.auto(tag_ty.toIntern());
+    try hasher.auto(nonexhaustive);
+    try hasher.auto(fields_len);
     // `field_values_arr` is already deduplicated by the InternPool!
-    std.hash.autoHash(&hasher, field_values_arr);
+    try hasher.auto(field_values_arr);
     // However, for field names, we need to iterate the individual fields, because the pointers (the
     // names are slices) mean that distinct values could ultimately result in the same enum type.
     for (0..fields_len) |field_idx| {
         const field_name_val = try field_names_arr.elemValue(pt, field_idx);
         const field_name = try sema.sliceToIpString(block, field_names_src, field_name_val, .{ .simple = .enum_field_names });
-        std.hash.autoHash(&hasher, field_name);
+        try hasher.auto(field_name);
+        if (check_reified) check_fields[field_idx] = .{
+            .name = field_name,
+            .value = (try field_values_arr.elemValue(pt, field_idx)).toIntern(),
+        };
     }
 
     switch (try ip.getReifiedEnumType(gpa, io, pt.tid, .{
@@ -20840,6 +20926,10 @@ fn zirReifyEnum(
         .int_tag_type = tag_ty.toIntern(),
     })) {
         .existing => |ty| {
+            if (check_reified) checkReified(zcu, ty, .{
+                .backing_ty = tag_ty.toIntern(),
+                .nonexhaustive = nonexhaustive,
+            }, check_fields);
             try sema.addTypeReferenceEntry(src, .fromInterned(ty));
             // No need for `ensureNamespaceUpToDate` because this type's namespace is always empty.
             return .fromIntern(ty);
@@ -26225,6 +26315,12 @@ fn safetyPanic(sema: *Sema, block: *Block, src: LazySrcLoc, panic_id: Zcu.Simple
 fn emitBackwardBranch(sema: *Sema, block: *Block, src: LazySrcLoc) !void {
     sema.branch_count += 1;
     if (sema.branch_count > sema.branch_quota) {
+        // With `order_independent` (issue #5), the quota of a generic instance depends on which
+        // callers were analyzed first. Retry it in the serial tail, after every caller has run.
+        if (Zcu.SemaParallel.shouldDeferQuotaFailure(sema.pt.zcu, sema.owner)) {
+            Zcu.SemaParallel.markDeferring(sema.pt);
+            return sema.failTransitive(.dependency_loop);
+        }
         const msg = msg: {
             const msg = try sema.errMsg(
                 src,
@@ -28786,7 +28882,7 @@ fn coerceExtra(
 
         // Add notes about function return type
         if (opts.is_ret and
-            !zcu.test_functions.contains(zcu.funcInfo(sema.func_index).owner_nav))
+            !Zcu.SemaParallel.isTestFunction(zcu, zcu.funcInfo(sema.func_index).owner_nav))
         {
             const ret_ty_src: LazySrcLoc = .{
                 .baseline = .{
@@ -30900,7 +30996,7 @@ fn ensureMemoizedStateResolved(sema: *Sema, src: LazySrcLoc, stage: InternPool.M
     try sema.declareDependency(.{ .memoized_state = stage });
 
     const reason: Zcu.DependencyReason = .{ .src = src, .type_layout_reason = undefined };
-    if (pt.zcu.analysis_in_progress.contains(unit)) {
+    if (Zcu.SemaParallel.onMyStack(pt, unit)) {
         return sema.failWithDependencyLoop(unit, &reason);
     }
     pt.ensureMemoizedStateUpToDate(stage, &reason) catch |err| switch (err) {
@@ -30935,7 +31031,7 @@ pub fn ensureNavResolved(sema: *Sema, block: *Block, src: LazySrcLoc, nav_index:
 
     const reason: Zcu.DependencyReason = .{ .src = src, .type_layout_reason = undefined };
 
-    if (zcu.analysis_in_progress.contains(anal_unit)) {
+    if (Zcu.SemaParallel.onMyStack(pt, anal_unit)) {
         return sema.failWithDependencyLoop(anal_unit, &reason);
     }
 
@@ -34063,7 +34159,7 @@ fn ensureFuncIesResolved(
 
     const reason: Zcu.DependencyReason = .{ .src = src, .type_layout_reason = undefined };
 
-    if (zcu.analysis_in_progress.contains(.wrap(.{ .func = func_index }))) {
+    if (Zcu.SemaParallel.onMyStack(pt, .wrap(.{ .func = func_index }))) {
         return sema.failWithDependencyLoop(.wrap(.{ .func = func_index }), &reason);
     }
 
@@ -34946,6 +35042,8 @@ pub fn flushExports(sema: *Sema) !void {
     const zcu = sema.pt.zcu;
     const gpa = zcu.gpa;
 
+    Zcu.SemaParallel.lockSide(zcu);
+    defer Zcu.SemaParallel.unlockSide(zcu);
     assert(!zcu.single_exports.contains(sema.owner));
     assert(!zcu.multi_exports.contains(sema.owner));
 
@@ -35314,6 +35412,161 @@ fn getExpectedBuiltinFnType(sema: *Sema, decl: Zcu.StdLangDecl) CompileError!Typ
     };
 }
 
+/// Computes `type_hash` for reified types. With `order_independent` (issue #8) it hashes content
+/// identities instead of raw intern-pool indices, so the hash, and the anonymous type name derived
+/// from it, is the same on every run. Otherwise it hashes exactly what upstream hashes.
+pub const TypeHasher = struct {
+    h: std.hash.Wyhash = .init(0),
+    pt: ?Zcu.PerThread,
+    /// `--debug-reify-hash-collide`
+    collide: bool,
+
+    pub fn init(pt: Zcu.PerThread) TypeHasher {
+        return .{
+            .pt = if (pt.zcu.sema.order_independent) pt else null,
+            .collide = pt.zcu.sema.config.reify_hash_collide,
+        };
+    }
+
+    pub fn auto(th: *TypeHasher, v: anytype) Allocator.Error!void {
+        if (th.pt) |pt| return Zcu.Identity.hashInto(pt, &th.h, v);
+        std.hash.autoHash(&th.h, v);
+    }
+
+    pub fn slice(th: *TypeHasher, v: anytype) Allocator.Error!void {
+        if (th.pt) |pt| return Zcu.Identity.hashInto(pt, &th.h, v);
+        th.h.update(std.mem.sliceAsBytes(v));
+    }
+
+    pub fn final(th: *TypeHasher) u64 {
+        if (check_reified and th.collide) return 0;
+        return th.h.final();
+    }
+};
+
+/// The intern pool finds a reified type by its ZIR instruction and `type_hash` alone, so two types
+/// with equal hashes silently become one. Debug compilers compare the type that was found with the
+/// one that was asked for (issue #8). This compares intern-pool indices, not identities, so it does
+/// not depend on the hashing code it checks.
+pub const check_reified = @import("builtin").mode == .debug;
+
+/// What `type_hash` covers of a reified type, except its fields.
+const ReifiedHeader = struct {
+    layout: std.lang.Type.ContainerLayout = .auto,
+    /// The backing integer type or tag type if the source gives one, otherwise `.none`.
+    backing_ty: InternPool.Index = .none,
+    nonexhaustive: bool = false,
+};
+
+/// What `type_hash` covers of one field of a reified type.
+pub const ReifiedField = struct {
+    name: InternPool.NullTerminatedString,
+    /// `.none` in an enum.
+    ty: InternPool.Index = .none,
+    /// Default value of a struct field, or tag value of an enum field.
+    value: InternPool.Index = .none,
+    alignment: Alignment = .none,
+    is_comptime: bool = false,
+};
+
+/// Panics if `existing` is not the type described by `header` and `fields`. Does not compare whether
+/// a union has a safety tag: `type_hash` leaves that out on purpose, as upstream does.
+pub fn checkReified(
+    zcu: *Zcu,
+    existing: InternPool.Index,
+    header: ReifiedHeader,
+    fields: []const ReifiedField,
+) void {
+    comptime assert(check_reified);
+    const ip = &zcu.intern_pool;
+    const ty: Type = .fromInterned(existing);
+    const key = ip.indexToKey(existing);
+    // Backing types that the source does not give are filled in by type resolution.
+    const found_header: ReifiedHeader, const found_len: usize = switch (key) {
+        .struct_type => found: {
+            const s = ip.loadStructType(existing);
+            const explicit = s.layout == .@"packed" and s.packed_backing_mode == .explicit;
+            break :found .{ .{
+                .layout = s.layout,
+                .backing_ty = if (explicit) s.packed_backing_int_type else .none,
+            }, s.field_names.len };
+        },
+        .union_type => found: {
+            const u = ip.loadUnionType(existing);
+            break :found .{ .{
+                .layout = u.layout,
+                .backing_ty = if (u.layout == .@"packed")
+                    (if (u.packed_backing_mode == .explicit) u.packed_backing_int_type else .none)
+                else
+                    (if (u.enum_tag_mode == .explicit) u.enum_tag_type else .none),
+            }, u.reified_field_names.len };
+        },
+        .enum_type => found: {
+            const e = ip.loadEnumType(existing);
+            break :found .{ .{
+                .backing_ty = e.int_tag_type,
+                .nonexhaustive = e.nonexhaustive,
+            }, e.field_names.len };
+        },
+        else => unreachable, // not a kind of type that is reified by hash
+    };
+    if (!std.meta.eql(found_header, header) or found_len != fields.len) std.debug.panic(
+        "two reified types have the same type_hash: '{f}' has {d} fields and {any}, expected {d} fields and {any}",
+        .{ ty.fmt(zcu), found_len, found_header, fields.len, header },
+    );
+    for (fields, 0..) |field, i| {
+        const found: ReifiedField = switch (key) {
+            .struct_type => found: {
+                const s = ip.loadStructType(existing);
+                break :found .{
+                    .name = s.field_names.get(ip)[i],
+                    .ty = s.field_types.get(ip)[i],
+                    .value = if (s.field_defaults.len == 0) .none else s.field_defaults.get(ip)[i],
+                    .alignment = s.field_aligns.getOrNone(ip, i),
+                    .is_comptime = s.field_is_comptime_bits.get(ip, i),
+                };
+            },
+            .union_type => found: {
+                const u = ip.loadUnionType(existing);
+                break :found .{
+                    .name = u.reified_field_names.get(ip)[i],
+                    .ty = u.field_types.get(ip)[i],
+                    .alignment = u.field_aligns.getOrNone(ip, i),
+                };
+            },
+            .enum_type => found: {
+                const e = ip.loadEnumType(existing);
+                break :found .{ .name = e.field_names.get(ip)[i], .value = e.field_values.get(ip)[i] };
+            },
+            else => unreachable, // checked above
+        };
+        if (!std.meta.eql(found, field)) std.debug.panic(
+            "two reified types have the same type_hash: '{f}' field {d} is '{f}' {any}, expected '{f}' {any}",
+            .{ ty.fmt(zcu), i, found.name.fmt(ip), found, field.name.fmt(ip), field },
+        );
+    }
+}
+
+/// Identity of a generic instance before it exists (issue #8): the arguments that make up its
+/// intern-pool key, hashed as content.
+fn instanceIdentity(
+    pt: Zcu.PerThread,
+    generic_owner: InternPool.Index,
+    comptime_args: []const InternPool.Index,
+    runtime_param_tys: []const InternPool.Index,
+    bare_return_type: InternPool.Index,
+    flags: struct { u32, bool, bool },
+) Allocator.Error!u64 {
+    var h = Zcu.Identity.hasher(pt.zcu, 0x66756e63); // "func"
+    // The pool ignores coercions of the generic owner, so the name has to as well.
+    try Zcu.Identity.hashInto(pt, &h, pt.zcu.intern_pool.unwrapCoercedFunc(generic_owner));
+    try Zcu.Identity.hashInto(pt, &h, comptime_args);
+    try Zcu.Identity.hashInto(pt, &h, runtime_param_tys);
+    try Zcu.Identity.hashInto(pt, &h, bare_return_type);
+    try Zcu.Identity.hashInto(pt, &h, flags);
+    return h.final();
+}
+
 pub fn setTypeName(
     sema: *Sema,
     block: *Block,
@@ -35329,6 +35582,35 @@ pub fn setTypeName(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
+    // Inside a generic instance, a type that captures nothing is the same type for every
+    // instance, so it would be named after whichever instance created it first. With
+    // `order_independent` (issue #8), name it after the generic function instead.
+    const name_ctx: InternPool.NullTerminatedString, const fqn_ctx: InternPool.NullTerminatedString = ctx: {
+        if (!zcu.sema.order_independent) break :ctx .{ block.type_name_ctx, block.type_fqn_ctx };
+        const func = switch (sema.owner.unwrap()) {
+            .func => |f| f,
+            else => break :ctx .{ block.type_name_ctx, block.type_fqn_ctx },
+        };
+        const generic_owner = zcu.funcInfo(func).generic_owner;
+        if (generic_owner == .none) break :ctx .{ block.type_name_ctx, block.type_fqn_ctx };
+        const captures_nothing = switch (ip.indexToKey(wip.index)) {
+            inline .struct_type, .union_type, .enum_type, .opaque_type => |key| switch (key) {
+                .declared => |d| switch (d.captures) {
+                    .owned => |c| c.len == 0,
+                    .external => |c| c.len == 0,
+                },
+                .reified, .generated_union_tag => false,
+            },
+            else => false,
+        };
+        if (!captures_nothing) break :ctx .{ block.type_name_ctx, block.type_fqn_ctx };
+        const instance_nav = ip.getNav(zcu.funcInfo(func).owner_nav);
+        // Only replace the context when it is the instance itself, not a nested type's name.
+        if (block.type_fqn_ctx != instance_nav.fqn) break :ctx .{ block.type_name_ctx, block.type_fqn_ctx };
+        const owner_nav = ip.getNav(zcu.funcInfo(generic_owner).owner_nav);
+        break :ctx .{ owner_nav.name, owner_nav.fqn };
+    };
+
     strat: switch (name_strategy) {
         .anon => {
             // It would be neat to have "struct:line:column" but this name has
@@ -35338,24 +35620,54 @@ pub fn setTypeName(
             // TODO: that would be possible, by detecting line number changes and renaming
             // types appropriately. However, `@typeName` becomes a problem then. If we remove
             // that builtin from the language, we can consider this.
+            if (zcu.sema.order_independent) {
+                // The counter below depends on analysis order. Name the type by its content
+                // identity instead (issue #8): same name on every run, any thread count.
+                const id = try Zcu.Identity.ofUnfinishedType(pt, wip.index);
+                var name = try ip.getOrPutStringFmt(
+                    gpa,
+                    io,
+                    pt.tid,
+                    "{f}__{s}_{x:0>16}",
+                    .{ name_ctx.fmt(ip), anon_prefix, id },
+                    .no_embedded_nulls,
+                );
+                var fqn = try ip.getOrPutStringFmt(
+                    gpa,
+                    io,
+                    pt.tid,
+                    "{f}__{s}_{x:0>16}",
+                    .{ fqn_ctx.fmt(ip), anon_prefix, id },
+                    .no_embedded_nulls,
+                );
+                if (try ip.claimMadeUpName(gpa, io, fqn, false, wip.index) == .rename) {
+                    const update = ip.name_clashes.update;
+                    name = try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}_g{d}", .{ name.fmt(ip), update }, .no_embedded_nulls);
+                    fqn = try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}_g{d}", .{ fqn.fmt(ip), update }, .no_embedded_nulls);
+                    assert(try ip.claimMadeUpName(gpa, io, fqn, true, wip.index) == .keep);
+                }
+                wip.setName(ip, name, fqn, .none);
+                break :strat;
+            }
+            // Atomic: analysis threads may name types at the same time (issue #7).
+            const anon_n = @atomicRmw(u32, &zcu.anon_name_counter, .Add, 1, .monotonic);
             wip.setName(ip, try ip.getOrPutStringFmt(
                 gpa,
                 io,
                 pt.tid,
                 "{f}__{s}_{d}",
-                .{ block.type_name_ctx.fmt(ip), anon_prefix, zcu.anon_name_counter },
+                .{ name_ctx.fmt(ip), anon_prefix, anon_n },
                 .no_embedded_nulls,
             ), try ip.getOrPutStringFmt(
                 gpa,
                 io,
                 pt.tid,
                 "{f}__{s}_{d}",
-                .{ block.type_fqn_ctx.fmt(ip), anon_prefix, zcu.anon_name_counter },
+                .{ fqn_ctx.fmt(ip), anon_prefix, anon_n },
                 .no_embedded_nulls,
             ), .none);
-            zcu.anon_name_counter += 1;
         },
-        .parent => wip.setName(ip, block.type_name_ctx, block.type_fqn_ctx, sema.owner.unwrap().nav_val.toOptional()),
+        .parent => wip.setName(ip, name_ctx, fqn_ctx, sema.owner.unwrap().nav_val.toOptional()),
         .func => {
             const fn_info = sema.code.getFnInfo(ip.funcZirBodyInst(sema.func_index).resolve(ip) orelse {
                 return sema.failTransitive(.{ .lost_tracking = ip.funcZirBodyInst(sema.func_index) });
@@ -35401,10 +35713,10 @@ pub fn setTypeName(
 
             w.writeByte(')') catch return error.OutOfMemory;
             wip.setName(ip, try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}{s}", .{
-                block.type_name_ctx.fmt(ip),
+                name_ctx.fmt(ip),
                 aw.written(),
             }, .no_embedded_nulls), try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}{s}", .{
-                block.type_fqn_ctx.fmt(ip),
+                fqn_ctx.fmt(ip),
                 aw.written(),
             }, .no_embedded_nulls), .none);
         },
@@ -35423,9 +35735,9 @@ pub fn setTypeName(
             };
             wip.setName(ip, try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}.{s}", .{
                 // this "{f}." should be elided, but there's currently no way to get the parent function
-                block.type_name_ctx.fmt(ip), var_name,
+                name_ctx.fmt(ip), var_name,
             }, .no_embedded_nulls), try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}.{s}", .{
-                block.type_fqn_ctx.fmt(ip), var_name,
+                fqn_ctx.fmt(ip), var_name,
             }, .no_embedded_nulls), .none);
         },
     }
@@ -35674,7 +35986,8 @@ fn zirOpaqueDecl(
 }
 
 /// Registers an error indicating a dependency loop: we have introduced a dependency on `want` (with
-/// reason `want_reason`) but have learnt that `want` is already in `zcu.analysis_in_progress`.
+/// reason `want_reason`) but have learnt that `want` is already on this thread's stack of units in
+/// progress.
 pub fn failWithDependencyLoop(
     sema: *Sema,
     want: AnalUnit,
@@ -35684,8 +35997,16 @@ pub fn failWithDependencyLoop(
     const zcu = pt.zcu;
     const gpa = zcu.comp.gpa;
 
-    const in_progress_len = zcu.analysis_in_progress.count();
-    var index = zcu.analysis_in_progress.getIndex(want).? + 1;
+    // While analysis threads run, where this thread entered the loop depends on timing, and so
+    // would the error. The units are retried on one thread instead, which reports it (issue #7).
+    if (zcu.sema.active) {
+        Zcu.SemaParallel.markDeferring(pt);
+        return sema.failTransitive(.dependency_loop);
+    }
+
+    const in_progress = &Zcu.SemaParallel.thread(zcu, pt.tid).in_progress;
+    const in_progress_len = in_progress.count();
+    var index = in_progress.getIndex(want).? + 1;
 
     try zcu.dependency_loops.ensureUnusedCapacity(gpa, 1);
     try zcu.dependency_loop_nodes.ensureUnusedCapacity(gpa, in_progress_len - index + 1);
@@ -35693,13 +36014,13 @@ pub fn failWithDependencyLoop(
     zcu.dependency_loops.putAssumeCapacityNoClobber(want, {});
 
     while (index <= in_progress_len) : (index += 1) {
-        const parent_unit = zcu.analysis_in_progress.keys()[index - 1];
+        const parent_unit = in_progress.keys()[index - 1];
         const unit, const reason = if (index == in_progress_len) .{
             want,
             want_reason,
         } else .{
-            zcu.analysis_in_progress.keys()[index],
-            zcu.analysis_in_progress.values()[index],
+            in_progress.keys()[index],
+            in_progress.values()[index],
         };
 
         zcu.dependency_loop_nodes.putAssumeCapacityNoClobber(parent_unit, .{
@@ -35728,6 +36049,8 @@ pub fn failTransitive(sema: *Sema, reason: Zcu.TransitiveFailureReason) SemaErro
 
     log.debug("transitive failure analyzing '{f}' ({t})", .{ zcu.fmtAnalUnit(unit), reason });
 
+    Zcu.SemaParallel.lockSide(zcu);
+    defer Zcu.SemaParallel.unlockSide(zcu);
     assert(!zcu.failed_analysis.contains(unit));
     try zcu.transitive_failed_analysis.putNoClobber(
         zcu.comp.gpa,

@@ -394,6 +394,77 @@ pub const Diags = struct {
     }
 };
 
+/// Order of output-carrying tables under `-freproducible` (issue #12): fully qualified name,
+/// then the P7 content identity, which breaks ties between equal names.
+pub const SortKey = struct {
+    /// Fully qualified name, or a P7 name such as "__anon_" ++ 16 hex digits.
+    bytes: []const u8,
+    /// P7 identity hash (`Zcu.Identity`).
+    identity: u64,
+    /// What the key belongs to: an index into the caller's own table.
+    index: u32,
+
+    pub fn lessThan(_: void, a: SortKey, b: SortKey) bool {
+        return switch (std.mem.order(u8, a.bytes, b.bytes)) {
+            .lt => true,
+            .gt => false,
+            .eq => a.identity < b.identity,
+        };
+    }
+};
+
+/// Room for any name written by `uavName` or `lazyName`.
+pub const MadeUpNameBuffer = ["__lazy_const_data_".len + 16 + "_g4294967295".len]u8;
+
+/// Symbol name for an anonymous constant (issue #8). Upstream numbers them; `number` is what the
+/// calling linker uses. That number depends on analysis order, so with `order_independent` the name
+/// has the constant's content identity instead. Call it once per symbol, not per reference.
+pub fn uavName(
+    zcu: *Zcu,
+    buf: *MadeUpNameBuffer,
+    number: u32,
+    val: InternPool.Index,
+) Allocator.Error![]const u8 {
+    return madeUpName(zcu, buf, .uav, number, val);
+}
+
+/// Like `uavName`, for a lazy symbol.
+pub fn lazyName(
+    zcu: *Zcu,
+    buf: *MadeUpNameBuffer,
+    number: u32,
+    lazy: File.LazySymbol,
+) Allocator.Error![]const u8 {
+    return madeUpName(zcu, buf, switch (lazy.kind) {
+        .code => .lazy_code,
+        .const_data => .lazy_const_data,
+    }, number, lazy.ty);
+}
+
+fn madeUpName(
+    zcu: *Zcu,
+    buf: *MadeUpNameBuffer,
+    kind: Zcu.NameClashTable.Key.Kind,
+    number: u32,
+    owner: InternPool.Index,
+) Allocator.Error![]const u8 {
+    const prefix = kind.prefix();
+    if (!zcu.sema.order_independent) {
+        return mem.print(buf, "{s}{d}", .{ prefix, number }) catch unreachable;
+    }
+    const gpa = zcu.comp.gpa;
+    const io = zcu.comp.io;
+    const clashes = &zcu.intern_pool.name_clashes;
+    const id = try Zcu.Identity.ofValueInLinker(zcu, owner);
+    switch (try clashes.claim(gpa, io, .{ .kind = kind, .id = id }, owner)) {
+        .keep => return mem.print(buf, "{s}{x:0>16}", .{ prefix, id }) catch unreachable,
+        .rename => {
+            assert(try clashes.claim(gpa, io, .{ .kind = kind, .renamed = true, .id = id }, owner) == .keep);
+            return mem.print(buf, "{s}{x:0>16}_g{d}", .{ prefix, id, clashes.update }) catch unreachable;
+        },
+    }
+}
+
 pub const File = struct {
     tag: Tag,
 
@@ -809,7 +880,7 @@ pub const File = struct {
     ///
     /// Asserts that the ZCU is not using the LLVM backend.
     fn zcuFilesReady(base: *File, zcu: *Zcu) Error!void {
-        assert(zcu.llvm_object == null);
+        assert(zcu.llvm_parts.len == 0);
         switch (base.tag) {
             else => {},
             inline .elf2 => |tag| {
@@ -821,7 +892,7 @@ pub const File = struct {
 
     /// Asserts that the ZCU is not using the LLVM backend.
     fn updateNav(base: *File, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) Error!void {
-        assert(pt.zcu.llvm_object == null);
+        assert(pt.zcu.llvm_parts.len == 0);
         const nav = pt.zcu.intern_pool.getNav(nav_index);
         assert(nav.resolved.?.value != .none);
 
@@ -837,7 +908,7 @@ pub const File = struct {
 
     /// Never called when LLVM is codegenning the ZCU.
     fn updateContainerType(base: *File, pt: Zcu.PerThread, ty: InternPool.Index, success: bool) Error!void {
-        assert(pt.zcu.llvm_object == null);
+        assert(pt.zcu.llvm_parts.len == 0);
         switch (base.tag) {
             .lld => unreachable,
             else => {},
@@ -859,7 +930,7 @@ pub const File = struct {
         /// take ownership of an embedded slice and replace it with `&.{}` in `mir`.
         mir: *codegen.AnyMir,
     ) Error!void {
-        assert(pt.zcu.llvm_object == null);
+        assert(pt.zcu.llvm_parts.len == 0);
         switch (base.tag) {
             .lld => unreachable,
             .plan9 => unreachable,
@@ -874,7 +945,7 @@ pub const File = struct {
     /// its line number has changed. The ZIR instruction `ti_id` has tag `.declaration`.
     /// Never called when LLVM is codegenning the ZCU.
     fn updateLineNumber(base: *File, pt: Zcu.PerThread, ti_id: InternPool.TrackedInst.Index, line: u32) Error!void {
-        assert(pt.zcu.llvm_object == null);
+        assert(pt.zcu.llvm_parts.len == 0);
         {
             const ti = ti_id.resolveFull(&pt.zcu.intern_pool).?;
             const file = pt.zcu.fileByIndex(ti.file);
@@ -909,7 +980,7 @@ pub const File = struct {
     }
 
     fn lostTracking(base: *File, pt: Zcu.PerThread, ti_id: InternPool.TrackedInst.Index) Error!void {
-        assert(base.comp.zcu.?.llvm_object == null);
+        assert(base.comp.zcu.?.llvm_parts.len == 0);
         switch (base.tag) {
             .lld => unreachable,
             .plan9 => unreachable,
@@ -960,7 +1031,7 @@ pub const File = struct {
     }
 
     pub fn updateErrorData(base: *File, pt: Zcu.PerThread) Error!void {
-        if (base.comp.zcu.?.llvm_object != null) return;
+        if (base.comp.zcu.?.llvm_parts.len != 0) return;
         switch (base.tag) {
             else => {},
             inline .elf2, .coff, .macho2 => |tag| {
@@ -1023,7 +1094,7 @@ pub const File = struct {
         pt: Zcu.PerThread,
         export_indices: []const Zcu.Export.Index,
     ) Error!void {
-        assert(pt.zcu.llvm_object == null);
+        assert(pt.zcu.llvm_parts.len == 0);
 
         crash_report.LinkerOp.start(base);
         defer crash_report.LinkerOp.stop(base);
@@ -1053,7 +1124,7 @@ pub const File = struct {
 
     /// Never called when LLVM is codegenning the ZCU.
     pub fn relocSymAddr(base: *File, reloc_info: RelocInfo) Error!void {
-        assert(base.comp.zcu.?.llvm_object == null);
+        assert(base.comp.zcu.?.llvm_parts.len == 0);
         switch (base.tag) {
             .lld => unreachable,
             .c => unreachable,
@@ -1075,7 +1146,7 @@ pub const File = struct {
         uav_val: InternPool.Index,
         uav_align: InternPool.Alignment,
     ) Error!SymbolId {
-        assert(pt.zcu.llvm_object == null);
+        assert(pt.zcu.llvm_parts.len == 0);
         switch (base.tag) {
             .lld => unreachable,
             .c => unreachable,
@@ -1092,7 +1163,7 @@ pub const File = struct {
 
     /// Never called when LLVM is codegenning the ZCU.
     pub fn navSymbol(base: *File, nav: InternPool.Nav.Index) Error!SymbolId {
-        assert(base.comp.zcu.?.llvm_object == null);
+        assert(base.comp.zcu.?.llvm_parts.len == 0);
         switch (base.tag) {
             .lld => unreachable,
             .c => unreachable,
@@ -1796,7 +1867,7 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
 
     const maybe_nav: ?InternPool.Nav.Index = switch (task) {
         .files_ready => {
-            if (zcu.llvm_object != null) return;
+            if (zcu.llvm_parts.len != 0) return;
             const lf = comp.bin_file orelse return;
             lf.zcuFilesReady(zcu) catch |err| switch (err) {
                 error.Canceled => io.recancel(),
@@ -1809,8 +1880,10 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
             const fqn_slice = ip.getNav(nav_index).fqn.toSlice(ip);
             const nav_prog_node = comp.link_prog_node.start(fqn_slice, 0);
             defer nav_prog_node.end();
-            if (zcu.llvm_object) |llvm_object| {
-                llvm_object.updateNav(pt, nav_index) catch |err| switch (err) {
+            if (zcu.llvm_parts.len != 0) {
+                Zcu.LlvmParts.updateNav(pt, nav_index) catch |err| switch (err) {
+                    error.Canceled => io.recancel(),
+                    error.AlreadyReported => return,
                     error.OutOfMemory => diags.setAllocFailure(),
                 };
             } else if (comp.bin_file) |lf| {
@@ -1839,7 +1912,7 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
             const nav_prog_node = comp.link_prog_node.start(fqn_slice, 0);
             defer nav_prog_node.end();
 
-            assert(zcu.llvm_object == null); // LLVM codegen doesn't produce MIR
+            assert(zcu.llvm_parts.len == 0); // LLVM codegen doesn't produce MIR
             if (comp.bin_file) |lf| {
                 lf.updateFunc(pt, func, &mir) catch |err| switch (err) {
                     error.Canceled => io.recancel(),
@@ -1853,8 +1926,8 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
             const fqn = Type.fromInterned(container_update.ty).containerTypeName(ip).fqn.toSlice(ip);
             const ty_prog_node = comp.link_prog_node.start(fqn, 0);
             defer ty_prog_node.end();
-            (if (zcu.llvm_object) |llvm_object|
-                llvm_object.updateContainerType(pt, container_update.ty, container_update.success)
+            (if (zcu.llvm_parts.len != 0)
+                Zcu.LlvmParts.updateContainerType(pt, container_update.ty, container_update.success)
             else if (comp.bin_file) |lf|
                 lf.updateContainerType(pt, container_update.ty, container_update.success)) catch |err| switch (err) {
                 error.OutOfMemory => diags.setAllocFailure(),
@@ -1866,7 +1939,7 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
         .debug_update_line_number => |line_update| nav: {
             const nav_prog_node = comp.link_prog_node.start("Update line number", 0);
             defer nav_prog_node.end();
-            if (pt.zcu.llvm_object == null) {
+            if (pt.zcu.llvm_parts.len == 0) {
                 if (comp.bin_file) |lf| {
                     lf.updateLineNumber(pt, line_update.inst, line_update.line) catch |err| switch (err) {
                         error.OutOfMemory => diags.setAllocFailure(),
@@ -1879,7 +1952,7 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
         .lost_tracking => |ti| nav: {
             const nav_prog_node = comp.link_prog_node.start("Lost tracking", 0);
             defer nav_prog_node.end();
-            if (pt.zcu.llvm_object == null) {
+            if (pt.zcu.llvm_parts.len == 0) {
                 if (comp.bin_file) |lf| {
                     lf.lostTracking(pt, ti) catch |err| switch (err) {
                         error.OutOfMemory => diags.setAllocFailure(),
@@ -1919,8 +1992,10 @@ pub fn linkTestFunctionsNav(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) 
     const zcu = pt.zcu;
     const comp = zcu.comp;
     const diags = &comp.link_diags;
-    if (zcu.llvm_object) |llvm_object| {
-        llvm_object.updateNav(pt, nav_index) catch |err| switch (err) {
+    if (zcu.llvm_parts.len != 0) {
+        Zcu.LlvmParts.updateNav(pt, nav_index) catch |err| switch (err) {
+            error.Canceled => comp.io.recancel(),
+            error.AlreadyReported => return,
             error.OutOfMemory => diags.setAllocFailure(),
         };
     } else if (comp.bin_file) |lf| {
