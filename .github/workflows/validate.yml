@@ -13,12 +13,19 @@ on:
     paths-ignore: ["doc/**", "**/*.md", ".github/workflows/macho-repro.yml"]
   pull_request:
   workflow_dispatch:
+  # sync-upstream.yml runs it on a merge with Codeberg master before moving `main`.
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build and test
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: validate-${{ github.ref }}
+  group: validate-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -33,6 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
 
       # The LLVM build inputs and the compiler's build tree need more than the runner's free space.

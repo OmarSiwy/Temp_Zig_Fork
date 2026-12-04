@@ -1,0 +1,109 @@
+# Keeps `main` equal to Codeberg's master with this fork's commits on top.
+#
+# Every 6 hours: merge Codeberg master into `main` on a staging branch (`sync/upstream`), build and
+# test the merge with validate.yml, and only if that passes fast-forward `main` and `parallel-sema`
+# to it. A merge conflict or a failed test opens (or comments on) an issue labelled
+# `upstream-sync`, and `main` stays where it was; resolve it on `sync/upstream` by hand and push.
+#
+# Merging, not rebasing: the fork's own commits keep their hashes, so flake.lock files that pin
+# them keep working. Pushes made with GITHUB_TOKEN start no workflows, which is why the tests run
+# here, before `main` moves.
+name: sync-upstream
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://codeberg.org/ziglang/zig.git
+
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      sha: ${{ steps.merge.outputs.sha }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge Codeberg master
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags "$UPSTREAM" master
+          upstream=$(git rev-parse FETCH_HEAD)
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+              echo "main already contains Codeberg master $upstream"
+              exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git merge --no-edit -m "Merge Codeberg master ${upstream:0:10}" "$upstream"; then
+              files=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
+              git merge --abort
+              gh label create upstream-sync --color d93f0b --description "Automatic merge of Codeberg master" 2>/dev/null || true
+              body="Merging Codeberg master \`$upstream\` into \`main\` conflicts in:"$'\n\n'"$files"$'\n\n'"Resolve it locally: merge \`$upstream\` into \`main\` on \`sync/upstream\`, push, and run validate.yml on it. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+              issue=$(gh issue list --label upstream-sync --state open --json number --jq '.[0].number')
+              if [ -n "$issue" ]; then gh issue comment "$issue" --body "$body"
+              else gh issue create --label upstream-sync --title "Upstream sync: merge conflict" --body "$body"; fi
+              exit 1
+          fi
+          git push --force origin HEAD:refs/heads/sync/upstream
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  validate:
+    needs: merge
+    if: needs.merge.outputs.sha != ''
+    uses: ./.github/workflows/validate.yml
+    with:
+      ref: ${{ needs.merge.outputs.sha }}
+
+  promote:
+    needs: [merge, validate]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.merge.outputs.sha }}
+          fetch-depth: 0
+
+      # Fast-forward only: if someone pushed to `main` meanwhile, this fails and the next run
+      # merges again.
+      - name: Move main and parallel-sema to the tested merge
+        run: git push origin "${{ needs.merge.outputs.sha }}:refs/heads/main" "${{ needs.merge.outputs.sha }}:refs/heads/parallel-sema"
+
+  report:
+    needs: [merge, validate]
+    if: failure() && needs.merge.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue for the failed tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh label create upstream-sync --color d93f0b --description "Automatic merge of Codeberg master" 2>/dev/null || true
+          body="The merge of Codeberg master \`${{ needs.merge.outputs.upstream }}\` (\`sync/upstream\` at \`${{ needs.merge.outputs.sha }}\`) merged cleanly but failed validate.yml: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. \`main\` was not moved."
+          issue=$(gh issue list --label upstream-sync --state open --json number --jq '.[0].number')
+          if [ -n "$issue" ]; then gh issue comment "$issue" --body "$body"
+          else gh issue create --label upstream-sync --title "Upstream sync: tests fail" --body "$body"; fi
