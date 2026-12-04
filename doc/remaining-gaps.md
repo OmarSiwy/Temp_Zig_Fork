@@ -2,8 +2,10 @@
 
 State on 2026-12-04. Branches: `parallel-sema` (upstream master 7d78b5f), `parallel-sema-0.17.1`,
 `parallel-sema-0.18-d924f83bf`. Each item names what is missing, why it matters, and what closes it.
-Upstream's own direction is collected in [upstream-progress.md](upstream-progress.md) and may change
-the order below.
+Upstream's own direction is collected in [upstream-progress.md](upstream-progress.md). In short:
+upstream has no parallel Sema and wants language changes before it (mlugg, 2026-04); it treats
+reproducible output as a bug to fix by ordering, without a flag (Codeberg #36946, #37696); and
+upstreaming this fork is closed by its policy on LLM-written code.
 
 ## 1. Shipping (blocks users)
 
@@ -21,6 +23,8 @@ the order below.
 | 2.1 | `parallel-sema` is 239 commits behind Codeberg master (2026-12-04). A trial merge conflicts in `src/Compilation.zig` and `src/codegen/llvm/lib.zig` only. | Merged, with `7d78b5f` as the explicit base (the fork's history is a squashed import, so git needs `--merge-base`), and `validate` green. |
 | 2.2 | Nothing keeps it current. | A scheduled workflow (daily): fetch Codeberg master, merge with the last synced upstream commit as base (recorded in a file, e.g. `UPSTREAM`), push to `parallel-sema-sync` when clean, which runs `validate`; open an issue with the conflicting files when not. A person (or an agent) merges `parallel-sema-sync` into `parallel-sema` after a green run. Needs `contents: write` and `issues: write` for that workflow only. |
 | 2.3 | The ports are frozen on one upstream commit each. | 0.17.1: follow upstream's `0.17.x` branch for point releases the same way. d924f83bf: frozen by design (it is VerA's pin); retire it when VerA moves. |
+| 2.5 | The flake's source is an allow-list (`sourceFor` in flake.nix), so a new build input upstream breaks the build until it is added: the first sync needed `doc/build` and `doc/build.html.in`. | Turn it into a deny-list (everything except `doc/*.md`, `ci/`, `.github/`, `prebuilt.json`), so only real build inputs change the source hash. |
+| 2.6 | Upstream is moving under the fork: `zig_llvm.cpp` is to be deleted (GitHub #25492), where the fork adds ~475 lines (split, thin link, sorting); upstream's LLVM plan is N `FuncGen` threads feeding one `Builder` (GitHub #20635, Codeberg PR #31678), not N modules; Elf2 had 133 upstream commits since September against the fork's ~890 added lines; Codeberg #37869 will make memoized comptime calls their own `AnalUnit`. | Each lands in a sync: keep the LLVM C++ frozen and small, prefer upstream's builder threads once they land (keep parts for Debug and `-flto` through LLD), stop extending Elf2 sort-at-flush, and replace the fork's memoized-call special cases when #37869 lands. |
 | 2.4 | The squashed import makes every sync a hand-specified 3-way merge. | Optional: re-import with upstream history (graft 7d78b5f) so plain `git merge upstream/master` works. Rewrites history of a pushed branch, so only with agreement. |
 
 ## 3. Correctness
@@ -34,7 +38,10 @@ the order below.
 | 3.5 | `parallel-sema-0.18-d924f83bf` with one thread names some anonymous constants one lower than stock (`__anon_2202` vs `__anon_2203`): one intern happens elsewhere. Code is identical. | Found and made identical, or documented as accepted. |
 | 3.6 | Untested: a second non-incremental update in one process (`--listen`, `zig build --watch` without `-fincremental`) with LLVM, on the ports, where the LLVM parts are freed after the first flush. | A test that runs two updates over `--listen`. |
 | 3.7 | CI runs a release compiler only, so the reify checks and the LLVM name-clash check (C2) never run. | A `validate` job that builds a Debug compiler with debug extensions (no LLVM where possible) and runs those checks. |
-| 3.8 | The Windows LTO link fails, also with upstream; skipped in CI. | Reported upstream, or fixed. |
+| 3.8 | The Windows LTO link fails, also with upstream; skipped in CI. | Fixed here. Reporting upstream is not an option: Zig's code of conduct bans LLM-written code, reports and prose, so this fork stays a fork. |
+| 3.10 | `InternPool.wip_depth` and `SemaParallel.current_tid` are `threadlocal`, which is wrong under `std.Io.Evented`, where tasks move between threads (found by reading, not reproduced). | Both carried in the per-thread state that `tid` selects, or a check that refuses analysis threads with an evented `Io`. |
+| 3.11 | Fixed 2026-12-04: the order-independent rules followed "more than one thread", and the automatic count is one on a host with one or two CPUs, so the same source could compile on one host and fail on another. They now follow "thread count not set explicitly". | Done (all three branches). |
+| 3.12 | Fixed 2026-12-04 on `sync/upstream`: upstream 8fee82026e unloads every file's source and AST after AstGen and reloads them lazily; two Sema error paths do that from analysis threads. Loading is now under `Zcu.lazy_file_mutex`. | Done; ports unaffected (they keep the AST). |
 | 3.9 | Auto threads changes three builtins' output (`@typeName` of anonymous types, `@compileLog` order, `@errorFromInt` at comptime). | Decide whether to keep, or make `@typeName` counters stable without hashes (per-parent counters in source order) so the default matches stock. |
 
 ## 4. Performance
