@@ -1,3 +1,23 @@
+# Parallel Zig (fork)
+
+This fork compiles Zig code on several threads: semantic analysis with `--sema-threads=N`
+(on by default: `-j` minus one, at most 8) and LLVM code generation with `-fllvm-parts=N`.
+Details and the small output differences are in [doc/parallel-sema.md](doc/parallel-sema.md).
+
+Building the Zig compiler itself (one module) on a Ryzen 7 8700F, 8 cores / 16 threads:
+
+| Build of the Zig compiler | Default (1 thread, 1 part) | 8 threads, 8 parts |
+|---|---|---|
+| Semantic analysis only | 9.3 s | 2.6 s (3.5×) |
+| Debug, LLVM | 67 s | **16 s (4.2×)** |
+| ReleaseFast, LLVM, default split | 447 s | 391 s (1.1×) |
+| ReleaseFast, LLVM, `-fllvm-split=thin` | 447 s | **114 s (3.9×)** |
+
+With the default split, ReleaseFast still optimizes one joined module, so it barely gains;
+`-fllvm-split=thin` optimizes the parts in parallel, at the cost of less inlining across parts.
+Builds that already run many small compiles at once (several modules under `zig build`) gain
+less.
+
 ![ZIG](https://ziglang.org/img/zig-logo-dynamic.svg)
 
 A general-purpose programming language and toolchain for maintaining
