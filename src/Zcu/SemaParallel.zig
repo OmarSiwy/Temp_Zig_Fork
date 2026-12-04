@@ -26,6 +26,10 @@ const Type = @import("../Type.zig");
 pub const Config = struct {
     /// Number of analysis threads. 1 means upstream's single-threaded path.
     threads: u32 = 1,
+    /// Use the order-independent rules (hash names, seeded error names, retried quotas) even with
+    /// one thread. Set when the thread count was chosen automatically, so that what compiles does
+    /// not depend on how many CPUs the host has.
+    order_independent: bool = false,
     /// Order in which ready units are picked. Anything but `.default` is a debugging aid (#3).
     order: Order = .default,
     /// Debugging aid (#4): defer every Nth unit, to test that a retry leaves nothing behind.
@@ -353,7 +357,7 @@ pub const State = struct {
             .shuffle => |seed| seed,
             else => 0,
         });
-        s.order_independent = config.threads > 1 or config.order != .default;
+        s.order_independent = config.order_independent or config.threads > 1 or config.order != .default;
     }
 
     /// Whether output tables are sorted at flush (#12). Set by `Zcu.initAfterCompilation`.
