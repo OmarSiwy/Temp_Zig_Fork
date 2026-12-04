@@ -540,7 +540,8 @@ const compile_usage =
     \\  -h, --help                Print this help and exit
     \\  --color [auto|off|on]     Enable or disable colored error messages
     \\  -j<N>                     Limit concurrent jobs (default is to use all CPU cores)
-    \\  --sema-threads=<N>        Analyze on up to N threads (default 1). Results can differ
+    \\  --sema-threads=<N>        Analyze on up to N threads (default: -j minus 1, at most 8).
+    \\                            1 is upstream's serial path. Results can differ
     \\                            from one thread only as listed in doc/parallel-sema.md
     \\  --name-hash-seed=<N>      With --sema-threads or -fllvm-parts above 1, change the hashes in
     \\                            names made up by the compiler, to resolve a name clash
@@ -952,6 +953,8 @@ fn buildOutputType(
     var debug_compile_errors = false;
     var debug_incremental = false;
     var sema_config: Zcu.SemaParallel.Config = .{};
+    // Without `--sema-threads` or `ZIG_SEMA_THREADS`, the thread count follows `-j`.
+    var sema_threads_set = false;
     var llvm_parts: u32 = 1;
     var llvm_split: ?Compilation.LlvmSplit = null;
     // Lets test harnesses run every compilation with threads without changing their command
@@ -959,6 +962,7 @@ fn buildOutputType(
     if (environ_map.get("ZIG_SEMA_THREADS")) |str| {
         sema_config.threads = std.fmt.parseUnsigned(u32, str, 10) catch 1;
         if (sema_config.threads < 1) sema_config.threads = 1;
+        sema_threads_set = true;
     }
     if (environ_map.get("ZIG_LLVM_PARTS")) |str| {
         llvm_parts = @max(1, std.fmt.parseUnsigned(u32, str, 10) catch 1);
@@ -1269,6 +1273,7 @@ fn buildOutputType(
                             fatal("unable to parse --sema-threads {q}: {t}", .{ str, err });
                         };
                         if (sema_config.threads < 1) fatal("--sema-threads must be at least 1", .{});
+                        sema_threads_set = true;
                     } else if (mem.cutPrefix(u8, arg, "--debug-sema-order=")) |str| {
                         sema_config.order = Zcu.SemaParallel.Order.parse(str) orelse {
                             fatal("expected default, reverse or shuffle:<seed> after --debug-sema-order=, found {q}", .{str});
@@ -3628,6 +3633,7 @@ fn buildOutputType(
         std.math.maxInt(Zcu.PerThread.IdBacking),
     );
     try setThreadLimit(arena, thread_limit);
+    if (!sema_threads_set) sema_config.threads = autoSemaThreads(thread_limit);
 
     for (create_module.c_source_files.items) |*src| {
         dev.check(.c_compiler);
@@ -5155,6 +5161,17 @@ fn jitCmd(
     return jitCmdInner(gpa, arena, io, args, environ_map, root_prog_node, thread_limit, options);
 }
 
+/// The default of `--sema-threads`: one id is left for the linker, and past 8 threads the
+/// compiler's own analysis gets no faster (doc/parallel-sema.md).
+fn autoSemaThreads(thread_limit: usize) u32 {
+    return @intCast(@max(1, @min(8, thread_limit -| 1)));
+}
+
+fn semaThreadsFromEnv(environ_map: *const process.Environ.Map) ?u32 {
+    const str = environ_map.get("ZIG_SEMA_THREADS") orelse return null;
+    return @max(1, std.fmt.parseUnsigned(u32, str, 10) catch 1);
+}
+
 fn jitCmdInner(
     gpa: Allocator,
     arena: Allocator,
@@ -5278,6 +5295,7 @@ fn jitCmdInner(
             .emit_bin = .yes_cache,
             .self_exe_path = self_exe_path,
             .thread_limit = thread_limit,
+            .sema_config = .{ .threads = semaThreadsFromEnv(environ_map) orelse autoSemaThreads(thread_limit) },
             .cache_mode = .whole,
             .environ_map = environ_map,
         }) catch |err| switch (err) {

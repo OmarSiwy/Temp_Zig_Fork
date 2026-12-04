@@ -1,7 +1,8 @@
 # Parallel semantic analysis
 
-`zig build-exe --sema-threads=N ...` analyzes with N threads. The default is 1,
-which runs exactly the upstream code path. The plan and the reasons behind each
+`zig build-exe --sema-threads=N ...` analyzes with N threads. The default is
+`-j` minus one, at most 8, and `zig build`'s own compiles use it too. `--sema-threads=1`
+runs exactly the upstream code path. The plan and the reasons behind each
 choice are in the fork's issues #1 to #12.
 
 ## Getting the compiler
@@ -118,7 +119,8 @@ whatever happens to the modules afterwards. `-flto=full -fllvm-split=thin` is an
 
 `test/lto/run.sh <zig> [reference-zig]` checks every row.
 
-Environment variables for test harnesses: `ZIG_SEMA_THREADS=N` sets the default of `--sema-threads`,
+Environment variables for test harnesses: `ZIG_SEMA_THREADS=N` sets the default of `--sema-threads`
+(`ZIG_SEMA_THREADS=1` turns threads off everywhere, including under `zig build`),
 and raises the default `-j` to at least N + 1. `ZIG_SEMA_PARALLEL_UPDATE_MIN=N` sets the default of
 `--debug-parallel-update-min`.
 
