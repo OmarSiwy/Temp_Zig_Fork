@@ -9465,7 +9465,12 @@ pub fn getFuncDecl(
             // about. The only way it could have a different ZIR `func` instruction is if the old
             // instruction has been lost and replaced with a new `TrackedInst.Index`.
             assert(zir_body_inst_ptr.resolve(ip) == null);
-            zir_body_inst_ptr.* = key.zir_body_inst;
+            // The function may live in another thread's `extra` (`extraMutex`). Take the pointer
+            // again under the lock: the list may have grown since.
+            const extra_mutex = ip.extraMutex(gop.existing.unwrap(ip).tid);
+            extra_mutex.lockUncancelable(io);
+            defer extra_mutex.unlock(io);
+            @atomicStore(TrackedInst.Index, ip.funcDeclInfo(gop.existing).zirBodyInstPtr(ip), key.zir_body_inst, .release);
         }
 
         return gop.existing;
@@ -9617,7 +9622,12 @@ pub fn getFuncDeclIes(
             // about. The only way it could have a different ZIR `func` instruction is if the old
             // instruction has been lost and replaced with a new `TrackedInst.Index`.
             assert(zir_body_inst_ptr.resolve(ip) == null);
-            zir_body_inst_ptr.* = key.zir_body_inst;
+            // The function may live in another thread's `extra` (`extraMutex`). Take the pointer
+            // again under the lock: the list may have grown since.
+            const extra_mutex = ip.extraMutex(func_gop.existing.unwrap(ip).tid);
+            extra_mutex.lockUncancelable(io);
+            defer extra_mutex.unlock(io);
+            @atomicStore(TrackedInst.Index, ip.funcDeclInfo(func_gop.existing).zirBodyInstPtr(ip), key.zir_body_inst, .release);
         }
 
         return func_gop.existing;
