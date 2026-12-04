@@ -1,0 +1,124 @@
+#todo {
+Type and value pair: `c` has no type annotation, so analyzing its value also settles its type unit.
+Each of 128 such declarations has one user of only its type and one user of its value.
+
+Race: one thread analyzes the value of `c` while a `comptime` block on another thread asks for its
+type. The type unit must be compared with the type from the previous update. If the thread that owns
+the type unit reads `c` only after the other thread stored the new type, it sees "unchanged", and
+`typeUser` is never re-analyzed.
+
+The `comptime` blocks exist to ask for the type at the right moment. On each update one of the two
+did not use `c` before, so it does not wait for `c`: it becomes ready together with the value of `c`,
+as soon as `Int` is known.
+
+typeUser adds up to 128 * bits. valueUser(i) = bits + i, which adds up to 128 * bits + 8128.
+#}
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+
+#write test.zig {
+const Int = @import("int.zig").Int;
+fn Pair(comptime i: usize) type {
+    return struct {
+        const c = @as(Int, @bitSizeOf(Int) + i);
+        comptime {
+            if (Int == u8) _ = &c;
+        }
+        comptime {
+            if (Int == u16) _ = &c;
+        }
+        fn typeUser() u32 {
+            return if (@TypeOf(&c) == *const u8) 8 else 16;
+        }
+        fn valueUser() u32 {
+            return c;
+        }
+    };
+}
+pub fn main() !void {
+    var types: u32 = 0;
+    var values: u32 = 0;
+    inline for (0..128) |i| {
+        types += Pair(i).typeUser();
+        values += Pair(i).valueUser();
+    }
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("types {d} values {d}\n", .{ types, values });
+}
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+#}
+#write int.zig {
+pub const Int = u8;
+#}
+#update
+#check stdout {
+types 1024 values 9152
+#}
+
+#write int.zig {
+pub const Int = u16;
+#}
+#update {
+u8 to u16, round 1#}
+#check stdout {
+types 2048 values 10176
+#}
+
+#write int.zig {
+pub const Int = u8;
+#}
+#update {
+u16 to u8, round 1#}
+#check stdout {
+types 1024 values 9152
+#}
+
+#write int.zig {
+pub const Int = u16;
+#}
+#update {
+u8 to u16, round 2#}
+#check stdout {
+types 2048 values 10176
+#}
+
+#write int.zig {
+pub const Int = u8;
+#}
+#update {
+u16 to u8, round 2#}
+#check stdout {
+types 1024 values 9152
+#}
+
+#write int.zig {
+pub const Int = u16;
+#}
+#update {
+u8 to u16, round 3#}
+#check stdout {
+types 2048 values 10176
+#}
+
+#write int.zig {
+pub const Int = u8;
+#}
+#update {
+u16 to u8, round 3#}
+#check stdout {
+types 1024 values 9152
+#}
+
+#write int.zig {
+pub const Int = u16;
+#}
+#update {
+u8 to u16, round 4#}
+#check stdout {
+types 2048 values 10176
+#}

@@ -1,0 +1,227 @@
+#todo {
+Namespace race: 64 functions in one file look names up in structs of another file.
+
+Race: every namespace is scanned again the first time it is used in an update, also when it did not
+change. Changing `Box` makes all 64 functions ready at once, and all of them ask for the namespace of
+the same existing struct `Box(u32)`, then for that of the unchanged struct `Fixed`. One thread must
+scan while the others wait. A thread that reads the declaration table during the scan finds no
+`base`, no `extra` or no `zero`.
+
+user(i) = i + extra, or i + base while there is no `extra`, so the output is 2016 + 64 * (that value).
+#}
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+
+#write test.zig {
+const lib = @import("lib.zig");
+fn user(comptime i: u32) u32 {
+    const B = lib.Box(u32);
+    const bonus = if (@hasDecl(B, "extra")) B.extra else B.base;
+    return i + bonus + lib.Fixed.zero;
+}
+pub fn main() !void {
+    var sum: u32 = 0;
+    inline for (0..64) |i| sum += user(i);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{sum});
+}
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+#}
+#write lib.zig {
+pub fn Box(comptime T: type) type {
+    return struct {
+        pub const pad0 = 0;
+        pub const pad1 = 1;
+        pub const pad2 = 2;
+        pub const pad3 = 3;
+        pub const pad4 = 4;
+        pub const pad5 = 5;
+        pub const pad6 = 6;
+        pub const pad7 = 7;
+        pub const base: T = 1;
+    };
+}
+pub const Fixed = struct {
+    pub const pad0 = 0;
+    pub const pad1 = 1;
+    pub const pad2 = 2;
+    pub const pad3 = 3;
+    pub const pad4 = 4;
+    pub const pad5 = 5;
+    pub const pad6 = 6;
+    pub const pad7 = 7;
+    pub const zero: u32 = 0;
+};
+#}
+#update
+#check stdout {
+2080
+#}
+
+#write lib.zig {
+pub fn Box(comptime T: type) type {
+    return struct {
+        pub const pad0 = 0;
+        pub const pad1 = 1;
+        pub const pad2 = 2;
+        pub const pad3 = 3;
+        pub const pad4 = 4;
+        pub const pad5 = 5;
+        pub const pad6 = 6;
+        pub const pad7 = 7;
+        pub const base: T = 1;
+        pub const extra: T = 100;
+    };
+}
+pub const Fixed = struct {
+    pub const pad0 = 0;
+    pub const pad1 = 1;
+    pub const pad2 = 2;
+    pub const pad3 = 3;
+    pub const pad4 = 4;
+    pub const pad5 = 5;
+    pub const pad6 = 6;
+    pub const pad7 = 7;
+    pub const zero: u32 = 0;
+};
+#}
+#update {
+add a declaration#}
+#check stdout {
+8416
+#}
+
+#write lib.zig {
+pub fn Box(comptime T: type) type {
+    return struct {
+        pub const pad0 = 0;
+        pub const pad1 = 1;
+        pub const pad2 = 2;
+        pub const pad3 = 3;
+        pub const pad4 = 4;
+        pub const pad5 = 5;
+        pub const pad6 = 6;
+        pub const pad7 = 7;
+        pub const base: T = 2;
+    };
+}
+pub const Fixed = struct {
+    pub const pad0 = 0;
+    pub const pad1 = 1;
+    pub const pad2 = 2;
+    pub const pad3 = 3;
+    pub const pad4 = 4;
+    pub const pad5 = 5;
+    pub const pad6 = 6;
+    pub const pad7 = 7;
+    pub const zero: u32 = 0;
+};
+#}
+#update {
+remove it and change another one#}
+#check stdout {
+2144
+#}
+
+#write lib.zig {
+pub fn Box(comptime T: type) type {
+    return struct {
+        pub const pad0 = 0;
+        pub const pad1 = 1;
+        pub const pad2 = 2;
+        pub const pad3 = 3;
+        pub const pad4 = 4;
+        pub const pad5 = 5;
+        pub const pad6 = 6;
+        pub const pad7 = 7;
+        pub const base: T = 2;
+        pub const extra: T = 1000;
+    };
+}
+pub const Fixed = struct {
+    pub const pad0 = 0;
+    pub const pad1 = 1;
+    pub const pad2 = 2;
+    pub const pad3 = 3;
+    pub const pad4 = 4;
+    pub const pad5 = 5;
+    pub const pad6 = 6;
+    pub const pad7 = 7;
+    pub const zero: u32 = 0;
+};
+#}
+#update {
+add it again#}
+#check stdout {
+66016
+#}
+
+#write lib.zig {
+pub fn Box(comptime T: type) type {
+    return struct {
+        pub const pad0 = 0;
+        pub const pad1 = 1;
+        pub const pad2 = 2;
+        pub const pad3 = 3;
+        pub const pad4 = 4;
+        pub const pad5 = 5;
+        pub const pad6 = 6;
+        pub const pad7 = 7;
+        pub const base: T = 2;
+        pub const extra: T = 2000;
+    };
+}
+pub const Fixed = struct {
+    pub const pad0 = 0;
+    pub const pad1 = 1;
+    pub const pad2 = 2;
+    pub const pad3 = 3;
+    pub const pad4 = 4;
+    pub const pad5 = 5;
+    pub const pad6 = 6;
+    pub const pad7 = 7;
+    pub const zero: u32 = 0;
+};
+#}
+#update {
+change it#}
+#check stdout {
+130016
+#}
+
+#write lib.zig {
+pub fn Box(comptime T: type) type {
+    return struct {
+        pub const pad0 = 0;
+        pub const pad1 = 1;
+        pub const pad2 = 2;
+        pub const pad3 = 3;
+        pub const pad4 = 4;
+        pub const pad5 = 5;
+        pub const pad6 = 6;
+        pub const pad7 = 7;
+        pub const base: T = 3;
+    };
+}
+pub const Fixed = struct {
+    pub const pad0 = 0;
+    pub const pad1 = 1;
+    pub const pad2 = 2;
+    pub const pad3 = 3;
+    pub const pad4 = 4;
+    pub const pad5 = 5;
+    pub const pad6 = 6;
+    pub const pad7 = 7;
+    pub const zero: u32 = 0;
+};
+#}
+#update {
+remove it again#}
+#check stdout {
+2208
+#}

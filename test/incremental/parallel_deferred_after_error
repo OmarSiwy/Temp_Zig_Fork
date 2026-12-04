@@ -1,0 +1,61 @@
+#todo {
+A unit that failed in the previous update is deferred to the serial tail in this one, and succeeds
+there. Everything that uses it must be analyzed again.
+
+A worker defers a unit when its result would depend on timing, and the units that use it defer too.
+`--debug-defer-every=1` defers every unit, so this case needs no threads and no luck. `b` fails while
+it is deferred, and it also failed in the previous update. If that counts as "nothing changed", `main`
+is told that it is up to date. The serial tail then repairs `b`, but `main` keeps its old failure, and
+the compiler panics: "referenced transitive analysis errors, but none actually emitted".
+#}
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+
+#exe {
+--name test
+--debug-defer-every=1
+-Mroot=test.zig
+#}
+
+#write test.zig {
+pub fn main() !void {
+    try std.Io.File.stdout().writeStreamingAll(io, b);
+}
+const a = "one";
+const b = a ++ "\n";
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+#}
+#update
+#check stdout {
+one
+#}
+
+#write test.zig {
+pub fn main() !void {
+    try std.Io.File.stdout().writeStreamingAll(io, b);
+}
+const a = @compileError("bad a");
+const b = a ++ "\n";
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+#}
+#update {
+introduce an error#}
+#check errors {
+test.zig:4:11: error: bad a
+#}
+
+#write test.zig {
+pub fn main() !void {
+    try std.Io.File.stdout().writeStreamingAll(io, b);
+}
+const a = "two";
+const b = a ++ "\n";
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+#}
+#update {
+fix the error#}
+#check stdout {
+two
+#}

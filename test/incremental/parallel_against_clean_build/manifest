@@ -1,0 +1,97 @@
+#todo {
+Against a clean build: an error, a dependency loop and their fixes, seen by 64 functions at once.
+The first compiler goes through all states with incremental updates. After it, a new compiler
+builds each state from scratch. Both are checked against the same file, so every update must give
+exactly what a clean build gives.
+
+Race: the failures. All 64 functions fail together, and on the next update they are ready together.
+A lost invalidation leaves a function with its old failure, or reports an error that is gone.
+After "fix the loop" the workers finish the declarations and then stop, because the old loop leaves
+`A` and `B` waiting for each other. The main thread analyzes them after the workers stopped, and
+asks for declarations that a worker finished (`beginUnit` with a non-empty claim table).
+
+user(i) = i + value + @sizeOf(B), so the output is 2016 + 64 * (value + @sizeOf(B)).
+#}
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+
+#write test.zig test.zig
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+
+#write state.zig 0/state.zig
+#update
+#check stdout 0/stdout
+
+#write state.zig 1/state.zig
+#update {
+introduce an error#}
+#check errors 1/errors
+
+#write state.zig 2/state.zig
+#update {
+replace it with a dependency loop#}
+#check errors 2/errors
+
+#write state.zig 3/state.zig
+#update {
+fix the loop#}
+#check stdout 3/stdout
+
+#write state.zig 2/state.zig
+#update {
+bring the loop back#}
+#check errors 2/errors
+
+#write state.zig 1/state.zig
+#update {
+replace the loop with an error#}
+#check errors 1/errors
+
+#write state.zig 0/state.zig
+#update {
+fix the error#}
+#check stdout 0/stdout
+
+#write state.zig 3/state.zig
+#update {
+change the types and the value#}
+#check stdout 3/stdout
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+#write state.zig 0/state.zig
+#update {
+clean build of state 0#}
+#check stdout 0/stdout
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+#write state.zig 1/state.zig
+#update {
+clean build of state 1#}
+#check errors 1/errors
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+#write state.zig 2/state.zig
+#update {
+clean build of state 2#}
+#check errors 2/errors
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+#write state.zig 3/state.zig
+#update {
+clean build of state 3#}
+#check stdout 3/stdout
