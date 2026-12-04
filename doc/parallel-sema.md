@@ -5,6 +5,18 @@
 runs exactly the upstream code path. The plan and the reasons behind each
 choice are in the fork's issues #1 to #12.
 
+This branch (`parallel-sema-0.18-d924f83bf`) is the same work on the older upstream snapshot
+0.18.0-dev.349 (d924f83bf); its compiler reports `0.18.0-dev.349+parallel-sema` when built with the
+flake. It differs from `parallel-sema` in these points:
+
+- The split of the LLVM backend into `Object.flush` (bitcode) and `codegen/llvm/lib.zig` (libllvm),
+  which `-fllvm-parts` builds on, is a backport of upstream ebce4c9f21.
+- `-freproducible` for the new ELF linker is not ported: this snapshot's linker is too different
+  from the one `Elf2.canonicalize` was written for. Asking for it there with threads is an error, and
+  `test/elf_repro/run.sh` skips those checks.
+- The incremental test cases use this snapshot's runner syntax (`#exe`, no comments), and
+  `test/incremental_random.sh` runs its generated cases through `zig build test-incremental`.
+
 ## Getting the compiler
 
 With [Nix](https://nixos.org) and flakes enabled, on Linux:
@@ -77,7 +89,7 @@ orders and 6 runs with 4 threads.
 
 | Flag | Effect |
 |---|---|
-| `-freproducible`, `-fno-reproducible` | Sort output at flush so every run writes the same bytes. Default: on where output would otherwise depend on thread timing (`--sema-threads` above 1, or `-fllvm-parts` above 1, which has that effect with one analysis thread too), the build is not incremental, and the output path supports it. That is `-ofmt=c` so far. Two more paths are written and switched off until they have been tested (`reproducible_enabled` in `src/Zcu/SemaParallel.zig`): the LLVM backend through LLD or the old Mach-O linker, and static, stripped, non-PIE executables from the new ELF linker. Asking for it elsewhere is an error. |
+| `-freproducible`, `-fno-reproducible` | Sort output at flush so every run writes the same bytes. Default: on where output would otherwise depend on thread timing (`--sema-threads` above 1, or `-fllvm-parts` above 1, which has that effect with one analysis thread too), the build is not incremental, and the output path supports it. That is `-ofmt=c` so far. The LLVM backend through LLD or the old Mach-O linker is written and switched off until it has been tested (`reproducible_enabled` in `src/Zcu/SemaParallel.zig`); the new ELF linker is not covered on this branch. Asking for it elsewhere is an error. |
 | `--name-hash-seed=N` | Changes the hashes in made-up names (difference 5). Only needed if the compiler reports that two different things got the same name. In later incremental updates it appends `_g<update>` to the new name instead of reporting. |
 | `-fllvm-parts=N` | LLVM: build N modules in parallel (at most 16). Debug compiles each to its own object file. ReleaseFast and ReleaseSafe join them, optimize the whole program as one module, then generate machine code in N parts in parallel. Executables and dynamic libraries only; not with `-femit-asm`, ReleaseSmall, `-fincremental`, fuzzing, `-fopt-bisect-limit` or a GPU target. A program with module-level assembly is joined and compiled as one module. Default 1. |
 | `-fllvm-split=codegen\|thin` | Where `-fllvm-parts` cuts the program in release modes. See "LTO and splitting". |

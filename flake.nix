@@ -1,5 +1,5 @@
 {
-  description = "Zig 0.18.0-dev with parallel semantic analysis (see issue #1)";
+  description = "Zig 0.18.0-dev.349 (d924f83bf) with parallel semantic analysis (see issue #1)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -7,7 +7,7 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      version = "0.18.0-dev.parallel-sema";
+      version = "0.18.0-dev.349+parallel-sema";
 
       # Only files that can change the compiler, so that editing documentation, CI or this flake
       # does not rebuild it. `build.zig` imports files from test/ and reads doc/langref.
@@ -137,7 +137,7 @@
         export HOME=$TMPDIR ZIG_GLOBAL_CACHE_DIR=$TMPDIR/g ZIG_LOCAL_CACHE_DIR=$TMPDIR/l
         cp -r ${self} src && chmod -R u+w src && cd src
         zig build ${step} -Denable-llvm=false -Dversion-string=${version} \
-          -Dskip-non-native -Dskip-release -Dskip-libc -Dskip-llvm -Dskip-cbe
+          -Dskip-non-native -Dskip-release -Dskip-libc -Dskip-llvm
         touch $out
       '';
     in
@@ -160,7 +160,8 @@
         in {
           fmt = testStep pkgs zig "test-fmt";
           behavior = testStep pkgs zig "test-behavior";
-          errors = testStep pkgs zig "test-errors";
+          # This snapshot has no test-errors step: compile error cases run in test-cases.
+          errors = testStep pkgs zig "test-cases";
           incremental = testStep pkgs zig "test-incremental";
         });
 
