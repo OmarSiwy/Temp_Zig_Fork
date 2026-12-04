@@ -1,0 +1,84 @@
+# Builds this branch's compiler with Nix, exactly as `nix build .#from-source` does for users, and
+# runs test/parallel_all.sh on it: analysis order, incremental random edits, LLVM parts, LTO and ELF
+# reproducibility.
+#
+# No secrets are used. Actions are pinned to commits; the tag each commit had when it was pinned is
+# in the comment. The Nix installer is checked against the hash below before it runs, and it checks
+# the hash of the Nix it downloads itself. Packages come from cache.nixos.org only.
+name: validate
+
+on:
+  push:
+    branches: ["parallel-sema", "parallel-sema-*"]
+    paths-ignore: ["doc/**", "**/*.md", ".github/workflows/macho-repro.yml"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NIX_VERSION: "2.35.6"
+  # sha256 of https://releases.nixos.org/nix/nix-2.35.6/install, downloaded on 2026-12-04.
+  NIX_INSTALL_SHA256: "6f7bf206efb54cd4941fb274930dbc74fdfc16fcb06757ef261c8d7d69cfd60e"
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The LLVM build inputs and the compiler's build tree need more than the runner's free space.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install Nix
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install" "https://releases.nixos.org/nix/nix-$NIX_VERSION/install"
+          echo "$NIX_INSTALL_SHA256  $RUNNER_TEMP/install" | sha256sum -c -
+          printf 'experimental-features = nix-command flakes\nmax-jobs = auto\n' > "$RUNNER_TEMP/nix.conf"
+          sh "$RUNNER_TEMP/install" --daemon --yes --nix-extra-conf-file "$RUNNER_TEMP/nix.conf"
+          echo /nix/var/nix/profiles/default/bin >> "$GITHUB_PATH"
+
+      - name: Build the compiler
+        run: |
+          nix build -L --print-out-paths .#from-source -o result
+          result/bin/zig version
+
+      - name: A program runs with the default settings (analysis threads on)
+        run: |
+          printf 'const std = @import("std");\npub fn main() void { std.debug.print("ok\\n", .{}); }\n' > "$RUNNER_TEMP/hello.zig"
+          result/bin/zig run "$RUNNER_TEMP/hello.zig"
+          result/bin/zig run -fllvm-parts=4 "$RUNNER_TEMP/hello.zig"
+          ZIG_SEMA_THREADS=1 result/bin/zig run "$RUNNER_TEMP/hello.zig"
+
+      # The LLVM tools (llvm-bcanalyzer, llvm-nm) of the LLVM this branch is built against, for
+      # test/lto/run.sh; the version is the one flake.nix uses.
+      - name: LLVM tools
+        run: |
+          llvm=$(grep -m1 -oE 'llvmPackages_[0-9]+' flake.nix)
+          echo "$(nix build --no-link --print-out-paths --inputs-from . "nixpkgs#$llvm.llvm")/bin" >> "$GITHUB_PATH"
+
+      # LTO_SKIP_CROSS=1 leaves out the Windows and WASI links: the Windows LTO link fails the same
+      # way with upstream Zig. The Mach-O check runs in macho-repro.yml, by hand.
+      - name: test/parallel_all.sh
+        run: |
+          ref=
+          if [ -n "${REFERENCE_ZIG_PKG:-}" ]; then
+              ref="$(nix build --no-link --print-out-paths --inputs-from . "$REFERENCE_ZIG_PKG")/bin/zig"
+              echo "reference: $("$ref" version)"
+          fi
+          LTO_SKIP_CROSS=1 test/parallel_all.sh "$PWD/result/bin/zig" ${ref:+"$ref"}
+        env:
+          # A stock compiler of the same upstream version, whose default output must have the same
+          # bytes. Empty where nixpkgs has none.
+          REFERENCE_ZIG_PKG: "nixpkgs#zig_0_17"
