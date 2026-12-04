@@ -62,6 +62,12 @@ comp: *Compilation,
 /// If the ZCU is emitting an LLVM object (i.e. we are using the LLVM backend), then this is the
 /// `LlvmObject` we are emitting to.
 llvm_object: ?LlvmObject.Ptr,
+/// The basename of the object file which will be emitted by LLVM for the ZCU. Once it is emitted,
+/// this object file is passed to the active linker implementation as an ordinary link input.
+/// Not part of `llvm_object` because that may have been destroyed by the time the linker runs.
+///
+/// For the full path, use `Compilation.resolveEmitPath` with `kind == .temp`.
+llvm_object_basename: ?[]const u8,
 
 /// Pointer to externally managed resource.
 root_mod: *Module,

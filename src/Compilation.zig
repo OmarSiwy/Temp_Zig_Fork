@@ -40,9 +40,10 @@ const libtsan = @import("libs/libtsan.zig");
 const Zir = std.zig.Zir;
 const Air = @import("Air.zig");
 const Builtin = @import("Builtin.zig");
-const LlvmObject = @import("codegen/llvm.zig").Object;
 const dev = @import("dev.zig");
 const Module = @import("Module.zig");
+const LlvmObject = @import("codegen/llvm.zig").Object;
+const libllvm = @import("codegen/llvm/lib.zig");
 
 pub const Config = @import("Compilation/Config.zig");
 
@@ -2082,6 +2083,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 .local_zir_cache = local_zir_cache,
                 .error_limit = error_limit,
                 .llvm_object = null,
+                .llvm_object_basename = null,
                 .analysis_roots_buffer = undefined,
                 .analysis_roots_len = 0,
                 .codegen_task_pool = try .init(arena),
@@ -2367,6 +2369,14 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             if (opt_zcu) |zcu| {
                 dev.check(.llvm_backend);
                 zcu.llvm_object = try LlvmObject.create(arena, zcu);
+                if (comp.emit_bin != null) zcu.llvm_object_basename = try std.zig.binNameAlloc(arena, .{
+                    .root_name = try std.fmt.allocPrint(arena, "{s}_zcu", .{comp.root_name}),
+                    .cpu_arch = target.cpu.arch,
+                    .os_tag = target.os.tag,
+                    .ofmt = target.ofmt,
+                    .abi = target.abi,
+                    .output_mode = .Obj,
+                });
             }
         }
 
@@ -3216,13 +3226,54 @@ pub fn resolveEmitPathFlush(
 
 fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error)!void {
     const io = comp.io;
+    const gpa = comp.gpa;
     const tid: Zcu.PerThread.Id = .acquire(io);
     defer tid.release(io);
     if (comp.zcu) |zcu| {
         if (zcu.llvm_object) |llvm_object| {
+            const want_libllvm_emit: bool =
+                zcu.llvm_object_basename != null or
+                comp.emit_asm != null or
+                comp.emit_llvm_ir != null or
+                comp.emit_llvm_bc != null;
 
-            // Emit the ZCU object from LLVM now; it's required to flush the output file.
-            // If there's an output file, it wants to decide where the LLVM object goes!
+            // `var` so that we can set it to `&.{}` later if we free the bitcode early.
+            var llvm_bitcode: []const u32 = bitcode: {
+                const active = zcu.activate(tid);
+                defer active.deactivate();
+                break :bitcode llvm_object.flush(active.pt, .{
+                    .pre_ir_path = comp.verbose_llvm_ir,
+                    .pre_bc_path = comp.verbose_llvm_bc,
+                    .want_bitcode = want_libllvm_emit,
+                }) catch |err| switch (err) {
+                    error.AlreadyReported => return,
+                    else => |e| return e,
+                };
+            };
+            defer gpa.free(llvm_bitcode);
+
+            const llvm_triple: [:0]u8 = triple: {
+                const slice = llvm_object.builder.target_triple.slice(&llvm_object.builder).?;
+                break :triple try gpa.dupeSentinel(u8, slice, 0);
+            };
+            defer gpa.free(llvm_triple);
+
+            // At this point we've emitted the IR/bitcode, so unless we're using incremental (where
+            // we need to preserve state for future updates), we are allowed to free `llvm_object`.
+            // We want to do this if possible because it can sometimes significantly reduce peak RSS
+            // during LLVM emit.
+            if (!comp.config.incremental) {
+                llvm_object.deinit();
+                zcu.llvm_object = null;
+            }
+
+            if (!want_libllvm_emit) return;
+
+            if (!build_options.have_llvm or !comp.config.use_lib_llvm) {
+                comp.link_diags.addError("emitting without libllvm not implemented", .{});
+                return;
+            }
+
             const sub_prog_node = comp.link_prog_node.start("LLVM Emit Object", 0);
             defer sub_prog_node.end();
 
@@ -3233,42 +3284,48 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 comp.time_report.?.stats.real_ns_llvm_emit = ns;
             };
 
-            const zcu_obj_path: ?Cache.Path = if (comp.bin_file != null) p: {
-                break :p try comp.resolveEmitPathFlush(arena, .temp, llvm_object.out_bin_basename);
+            const llvm_context, const llvm_module = libllvm.loadGeneratedBitcode(
+                comp,
+                llvm_bitcode,
+            ) catch |err| switch (err) {
+                error.AlreadyReported => return,
+                else => |e| return e,
+            };
+            defer llvm_context.dispose();
+
+            // At this point we're done with the raw bitcode, so free it now. Like before, we are
+            // doing this to minimize peak RSS during LLVM emit.
+            gpa.free(llvm_bitcode);
+            llvm_bitcode = &.{};
+
+            const zcu_obj_path: ?Cache.Path = if (zcu.llvm_object_basename) |basename| path: {
+                break :path try comp.resolveEmitPathFlush(arena, .temp, basename);
             } else null;
 
-            const active = zcu.activate(tid);
-            defer active.deactivate();
-            llvm_object.emit(active.pt, .{
-                .pre_ir_path = comp.verbose_llvm_ir,
-                .pre_bc_path = comp.verbose_llvm_bc,
-
-                .bin_path = if (zcu_obj_path) |p| try p.toStringZ(arena) else null,
+            libllvm.emit(comp, llvm_context, llvm_module, .{
+                .llvm_triple = llvm_triple,
+                .bin_path = p: {
+                    const p = zcu_obj_path orelse break :p null;
+                    break :p try p.toStringZ(arena);
+                },
                 .asm_path = p: {
                     const raw = comp.emit_asm orelse break :p null;
                     const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
                     break :p try p.toStringZ(arena);
                 },
-                .post_ir_path = p: {
+                .opt_ir_path = p: {
                     const raw = comp.emit_llvm_ir orelse break :p null;
                     const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
                     break :p try p.toStringZ(arena);
                 },
-                .post_bc_path = p: {
+                .opt_bc_path = p: {
                     const raw = comp.emit_llvm_bc orelse break :p null;
                     const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
                     break :p try p.toStringZ(arena);
                 },
-
-                .is_debug = comp.root_mod.optimize_mode == .debug,
-                .is_small = comp.root_mod.optimize_mode == .small,
-                .time_report = if (comp.time_report) |*p| p else null,
-                .sanitize_thread = comp.config.any_sanitize_thread,
-                .fuzz = comp.config.any_fuzz,
-                .lto = comp.config.lto,
             }) catch |err| switch (err) {
-                error.Canceled, error.OutOfMemory => |e| return e,
-                error.AlreadyReported => {},
+                error.AlreadyReported => return,
+                else => |e| return e,
             };
 
             if (zcu_obj_path) |path| {
@@ -3280,6 +3337,8 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                     error.Canceled, error.OutOfMemory => |e| return e,
                     error.AlreadyReported => return,
                 };
+            } else {
+                return;
             }
         }
     }
