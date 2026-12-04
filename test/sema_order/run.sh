@@ -9,6 +9,9 @@
 #
 # Usage: test/sema_order/run.sh <zig> [reference-zig]
 set -eu
+# Analysis threads default to -j minus one; "default output" here means stock Zig's, one thread.
+# Checks that want threads pass --sema-threads, which overrides this.
+export ZIG_SEMA_THREADS=1
 zig=$1
 ref=${2:-}
 dir=$(cd "$(dirname "$0")" && pwd)
