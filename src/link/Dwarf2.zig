@@ -4432,9 +4432,6 @@ pub fn updateLineNumber(
 }
 
 pub fn lostTracking(dwarf: *Dwarf, di_nw: *link.MappedFile.Node.Writer) link.EmitError!void {
-    // The node shrinks to one abbreviation code. A relocation left over from its previous contents
-    // would be written past its end when the target moves.
-    dwarf.resetNodeRelocs(di_nw.node);
     try dwarf.abbrevCode(di_nw, .decl_lost);
 }
 
