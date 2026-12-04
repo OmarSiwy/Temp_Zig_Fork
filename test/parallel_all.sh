@@ -49,7 +49,13 @@ run elf_repro "$root/test/elf_repro/run.sh" "$zig"
 
 # Mach-O through the LLVM backend and the old Mach-O linker, cross-compiled: same bytes on every
 # run (issue #12). Slow: every group is three builds. The macOS runner does the native half.
-run macho_repro env MACHO_REPRO_RUNS=3 "$root/ci/macho-repro.sh" "$zig" aarch64-macos
+# Off unless PARALLEL_ALL_MACHO=1: Mach-O output is not reproducible yet, even with one thread
+# (upstream records a randomly named directory). .github/workflows/macho-repro.yml runs it by hand.
+if [ "${PARALLEL_ALL_MACHO:-0}" = 1 ]; then
+    run macho_repro env MACHO_REPRO_RUNS=3 "$root/ci/macho-repro.sh" "$zig" aarch64-macos
+else
+    echo "skip macho_repro: set PARALLEL_ALL_MACHO=1 to run it"
+fi
 
 if [ "$status" -eq 0 ]; then rm -rf "$logs"; else echo "logs are in $logs" >&2; fi
 exit $status

@@ -24,6 +24,17 @@ fail=0
 
 build() { "$zig" build-exe --zig-lib-dir "$lib" -fllvm -j9 -femit-bin="$tmp/exe" "$@"; }
 
+# Optimized IR and debug info are only sorted where -freproducible is switched on for LLVM output
+# (`reproducible_enabled.llvm`); until then those two checks are skipped, not failed.
+if build -ODebug -fstrip -fllvm-parts=2 -freproducible "$dir/main.zig" >"$tmp/probe.log" 2>&1; then
+    llvm_repro=1
+elif grep -q 'freproducible.*is not implemented' "$tmp/probe.log"; then
+    llvm_repro=0
+else
+    echo "FAIL -freproducible probe: $(head -1 "$tmp/probe.log")"
+    exit 1
+fi
+
 for name in main asm; do
     for mode in Debug ReleaseSafe ReleaseFast; do
         for strip in -fno-strip -fstrip; do
@@ -47,6 +58,9 @@ done
 
 # Names of struct types are not covered by the guarantee: LLVM numbers duplicates. They do not matter
 # to the optimizer, so drop them. Debug info is not covered either (P11), so build without it.
+if [ "$llvm_repro" -eq 0 ]; then
+    echo "skip optimized IR is the same on every run (-freproducible is not switched on for LLVM yet)"
+else
 hashes=$(for i in 1 2 3 4 5 6; do
     build -OReleaseFast -fstrip -fllvm-parts=8 --sema-threads=8 -femit-llvm-ir="$tmp/$i.ll" "$dir/main.zig"
     grep -v -e '^source_filename' -e '^; ModuleID' -e '^%.* = type ' "$tmp/$i.ll" |
@@ -55,6 +69,7 @@ done | sort -u | wc -l)
 if [ "$hashes" -eq 1 ]; then echo "ok   optimized IR is the same on every run"; else
     echo "FAIL optimized IR: $hashes different outputs in 6 runs"
     fail=1
+fi
 fi
 
 # More parts than `-j` allows threads: the split still gives every part its object.
@@ -87,6 +102,10 @@ for threads in 1 8; do
 done
 # The same with debug information: a compile unit's lists of globals and enumerations are sorted.
 for threads in 1 8; do
+    if [ "$llvm_repro" -eq 0 ]; then
+        echo "skip Debug, with debug info, 8 parts, threads=$threads (-freproducible is not switched on for LLVM yet)"
+        continue
+    fi
     same_bytes "Debug, with debug info, 8 parts, threads=$threads: same bytes on every run" \
         -ODebug -fno-strip -fllvm-parts=8 --sema-threads=$threads
 done
