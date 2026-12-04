@@ -1,0 +1,83 @@
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+
+#write test.zig test.zig
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+
+#write state.zig 0/state.zig
+#update
+#check stdout 0/stdout
+
+#write state.zig 1/state.zig
+#update {
+introduce an error#}
+#check errors 1/errors
+
+#write state.zig 2/state.zig
+#update {
+replace it with a dependency loop#}
+#check errors 2/errors
+
+#write state.zig 3/state.zig
+#update {
+fix the loop#}
+#check stdout 3/stdout
+
+#write state.zig 2/state.zig
+#update {
+bring the loop back#}
+#check errors 2/errors
+
+#write state.zig 1/state.zig
+#update {
+replace the loop with an error#}
+#check errors 1/errors
+
+#write state.zig 0/state.zig
+#update {
+fix the error#}
+#check stdout 0/stdout
+
+#write state.zig 3/state.zig
+#update {
+change the types and the value#}
+#check stdout 3/stdout
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+#write state.zig 0/state.zig
+#update {
+clean build of state 0#}
+#check stdout 0/stdout
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+#write state.zig 1/state.zig
+#update {
+clean build of state 1#}
+#check errors 1/errors
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+#write state.zig 2/state.zig
+#update {
+clean build of state 2#}
+#check errors 2/errors
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+#write state.zig 3/state.zig
+#update {
+clean build of state 3#}
+#check stdout 3/stdout

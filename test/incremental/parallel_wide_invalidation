@@ -1,0 +1,83 @@
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+
+#exe {
+--name test
+-Mroot=test.zig
+#}
+
+#write test.zig {
+const N = @import("n.zig").N;
+fn value(comptime i: usize) usize {
+    return N + i;
+}
+fn bytes(comptime i: usize) [N]u8 {
+    return @splat(i % 100);
+}
+fn valueBlock(comptime b: usize) usize {
+    var sum: usize = 0;
+    inline for (0..100) |i| sum += value(b * 100 + i);
+    return sum;
+}
+fn bytesBlock(comptime b: usize) usize {
+    var sum: usize = 0;
+    inline for (0..100) |i| {
+        const array = bytes(b * 100 + i);
+        for (array) |x| sum += x;
+    }
+    return sum;
+}
+pub fn main() !void {
+    var values_sum: usize = 0;
+    inline for (0..50) |b| values_sum += valueBlock(b);
+    var bytes_sum: usize = 0;
+    inline for (0..5) |b| bytes_sum += bytesBlock(b);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("values {d} bytes {d}\n", .{ values_sum, bytes_sum });
+}
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+#}
+#write n.zig {
+pub const N = 4;
+#}
+#update
+#check stdout {
+values 12517500 bytes 99000
+#}
+
+#write n.zig {
+pub const N = 8;
+#}
+#update {
+change the constant#}
+#check stdout {
+values 12537500 bytes 198000
+#}
+
+#write n.zig {
+pub const N = 4 + 4;
+#}
+#update {
+same value, so every user is told it is up to date#}
+#check stdout {
+values 12537500 bytes 198000
+#}
+
+#write n.zig {
+pub const N = 3;
+#}
+#update {
+change the constant again#}
+#check stdout {
+values 12512500 bytes 74250
+#}
+
+#write n.zig {
+pub const N = 8;
+#}
+#update {
+change the constant back#}
+#check stdout {
+values 12537500 bytes 198000
+#}
