@@ -9,9 +9,9 @@
 name: macho-repro
 
 on:
+  # By hand only: Mach-O output is not reproducible yet. Upstream puts the ZCU object in a randomly
+  # named directory, and the executable records its path.
   workflow_dispatch:
-  push:
-    branches: [parallel-sema]
 
 permissions:
   contents: read

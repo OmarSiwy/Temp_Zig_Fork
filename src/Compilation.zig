@@ -2707,7 +2707,9 @@ pub fn llvmPartCount(comp: *const Compilation) u32 {
     }
     if (comp.emit_asm != null) return 1;
     switch (comp.getTarget().ofmt) {
-        .elf, .macho, .coff, .wasm => {},
+        .elf, .coff, .wasm => {},
+        // ponytail: one part on Mach-O. With several, a weak export defined in one part is
+        // undefined at link time (ci/macho-repro.sh, group zig_and_c). Lift this once that passes.
         else => return 1,
     }
     switch (comp.getTarget().cpu.arch) {

@@ -25,8 +25,9 @@ noinline fn ptrA() *const [4]u32 {
 noinline fn ptrB() *const [4]u32 {
     return shared_ptr;
 }
-// The same constant with a greater alignment, so that its owner has to raise it.
-const over_aligned: *align(64) const [4]u32 = &.{ 1, 2, 3, 4 };
+// The same contents with a greater alignment, which needs a declaration of its own.
+const over_aligned_array: [4]u32 align(64) = .{ 1, 2, 3, 4 };
+const over_aligned: *align(64) const [4]u32 = &over_aligned_array;
 noinline fn ptrC() *align(64) const [4]u32 {
     return over_aligned;
 }
