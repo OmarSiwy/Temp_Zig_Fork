@@ -1928,6 +1928,9 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 return diag.fail(.{ .create_cache_path = .{ .which = .local, .sub = "h", .err = err } });
             },
             .cwd = options.dirs.cwd,
+            // This is mainly expected to benefit C/C++ compilations where the
+            // same headers may be included many times across objects.
+            .memoize_digests = true,
         };
         comptime assert(0 == @backingInt(std.zig.Server.Message.PathPrefix.cwd));
         comptime assert(1 == @backingInt(std.zig.Server.Message.PathPrefix.zig_lib));
@@ -2663,6 +2666,7 @@ pub fn destroy(comp: *Compilation) void {
 
     comp.clearMiscFailures();
 
+    comp.cache_parent.deinit();
     comp.cache_parent.manifest_dir.close(io);
 }
 
@@ -3024,14 +3028,6 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
             whole.cache_manifest = &man;
             try addNonIncrementalStuffToCacheManifest(comp, &man);
 
-            // Under `--time-report`, ignore cache hits; do the work anyway for those juicy numbers.
-            const ignore_hit = comp.time_report != null;
-
-            if (ignore_hit) {
-                // We're going to do the work regardless of whether this is a hit or a miss.
-                man.want_shared_lock = false;
-            }
-
             var diag: Cache.Manifest.CheckDiagnostic = undefined;
             const status = man.check(&diag, main_progress_node) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => |e| return e,
@@ -3039,8 +3035,8 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
                     return comp.setMiscFailure(.check_whole_cache, "checking cache failed: {f}", .{diag.fmt(&man)});
                 },
             };
-            log.debug("{s} whole cache {f} ignore_hit={}", .{ comp.root_name, status.fmt(&man), ignore_hit });
-            if (status == .hit and !ignore_hit) {
+            log.debug("{s} whole cache {f}", .{ comp.root_name, status.fmt(&man) });
+            if (status == .hit) {
                 // In this case the cache hit contains the full set of file system inputs. Nice!
                 if (comp.file_system_inputs) |buf| try man.populateFileSystemInputs(buf);
                 if (comp.parent_whole_cache) |pwc| {
@@ -3057,11 +3053,6 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
                 assert(whole.lock == null);
                 whole.lock = man.toOwnedLock();
                 return;
-            }
-
-            if (ignore_hit) {
-                // Okay, now set this back so that `Manifest.finalize` will downgrade our lock later.
-                man.want_shared_lock = true;
             }
 
             // Compile the artifacts to a temporary directory.
@@ -3461,6 +3452,12 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             // one of them was lowered under a made-up name, so nothing may be emitted or linked.
             if (zcu.intern_pool.name_clashes.anyLlvm(io)) return;
 
+            // Parts already emitted on their own tasks (`flushLlvmPart`) have no object any more.
+            var any_minsize = false;
+            for (zcu.llvm_parts) |part| {
+                if (part.object) |object| any_minsize = any_minsize or object.any_minsize;
+            }
+
             // At this point we've emitted the IR/bitcode, so unless we're using incremental (where
             // we need to preserve state for future updates), we are allowed to free `llvm_parts`.
             // We want to do this if possible because it can sometimes significantly reduce peak RSS
@@ -3521,6 +3518,7 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                         const p = try comp.resolveEmitPathFlush(arena, .artifact, raw);
                         break :p try p.toStringZ(arena);
                     },
+                    .any_minsize = any_minsize,
                 }) catch |err| switch (err) {
                     error.AlreadyReported => return,
                     else => |e| return e,
@@ -3663,6 +3661,7 @@ fn flushLlvmPart(
     const gpa = comp.gpa;
 
     const object = part.object.?;
+    const any_minsize = object.any_minsize;
     var bitcode: []const u32 = bitcode: {
         const active = comp.zcu.?.activate(tid);
         defer active.deactivate();
@@ -3696,6 +3695,7 @@ fn flushLlvmPart(
         .opt_ir_path = null,
         .opt_bc_path = null,
         .thin = comp.llvmPartsThin(),
+        .any_minsize = any_minsize,
     });
     return &.{};
 }
@@ -5288,15 +5288,19 @@ fn docsCopyModule(
         const root_dir, const sub_path = root.openInfo(&comp.dirs);
         break :d root_dir.openDir(io, sub_path, .{ .iterate = true });
     } catch |err| {
-        return comp.lockAndSetMiscFailure(.docs_copy, "unable to open directory '{f}': {t}", .{ root.fmt(comp), err });
+        return comp.lockAndSetMiscFailure(.docs_copy, "unable to open directory {qf}: {t}", .{
+            root.fmt(comp), err,
+        });
     };
     defer mod_dir.close(io);
 
     var walker = try mod_dir.walk(comp.gpa);
     defer walker.deinit(io);
 
-    var archiver: std.tar.Writer = .{ .underlying_writer = &tar_file_writer.interface };
-    archiver.prefix = name;
+    var archiver: std.tar.Writer = .{
+        .underlying_writer = &tar_file_writer.interface,
+        .prefix = name,
+    };
 
     var path_buf: std.ArrayList(u8) = .empty;
     defer path_buf.deinit(comp.gpa);
@@ -5313,15 +5317,15 @@ fn docsCopyModule(
             else => continue,
         }
         var file = mod_dir.openFile(io, entry.path, .{}) catch |err| {
-            return comp.lockAndSetMiscFailure(.docs_copy, "unable to open {f}{s}: {t}", .{
+            return comp.lockAndSetMiscFailure(.docs_copy, "opening {f}/{s} failed: {t}", .{
                 root.fmt(comp), entry.path, err,
             });
         };
         defer file.close(io);
-        const stat = try file.stat(io);
-        var file_reader: Io.File.Reader = .initSize(file, io, &buffer, stat.size);
 
-        const posix_path = if (comptime std.fs.path.sep == std.fs.path.sep_posix)
+        var file_reader: Io.File.Reader = .init(file, io, &buffer);
+
+        const posix_path = if (std.fs.path.sep == std.fs.path.sep_posix)
             entry.path
         else blk: {
             path_buf.clearRetainingCapacity();
@@ -5330,8 +5334,8 @@ fn docsCopyModule(
             break :blk path_buf.items;
         };
 
-        archiver.writeFileTimestamp(posix_path, &file_reader, stat.mtime) catch |err| {
-            return comp.lockAndSetMiscFailure(.docs_copy, "unable to archive {f}{s}: {t}", .{
+        archiver.writeFile(posix_path, &file_reader, .{}) catch |err| {
+            return comp.lockAndSetMiscFailure(.docs_copy, "archiving {f}/{s} failed: {t}", .{
                 root.fmt(comp), entry.path, err,
             });
         };

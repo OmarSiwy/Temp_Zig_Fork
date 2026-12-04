@@ -710,15 +710,12 @@ pub fn updateFile(
     };
     defer cache_file.close(io);
 
-    // Under `--time-report`, ignore cache hits; do the work anyway for those juicy numbers.
-    const ignore_hit = comp.time_report != null;
-
     const need_update = while (true) {
         const result = switch (file.getMode()) {
             inline else => |mode| try loadZirZoirCache(zcu, cache_file, stat, file, mode),
         };
         switch (result) {
-            .success => if (!ignore_hit) {
+            .success => {
                 log.debug("AstGen cached success: {f}", .{file.path.fmt(comp)});
                 break false;
             },
@@ -813,6 +810,10 @@ pub fn updateFile(
                 comp.mutex.lockUncancelable(io);
                 defer comp.mutex.unlock(io);
                 try zcu.failed_files.putNoClobber(gpa, file_index, null);
+            } else {
+                assert(!file.is_builtin);
+                file.unloadTree(gpa);
+                file.unloadSource(gpa);
             }
             if (zir.loweringFailed()) {
                 file.status = .astgen_failure;
@@ -827,6 +828,9 @@ pub fn updateFile(
                 defer comp.mutex.unlock(io);
                 try zcu.failed_files.putNoClobber(gpa, file_index, null);
             } else {
+                file.unloadTree(gpa);
+                file.unloadSource(gpa);
+
                 file.status = .success;
             }
         },

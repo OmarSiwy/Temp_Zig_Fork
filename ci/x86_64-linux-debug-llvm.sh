@@ -10,7 +10,7 @@ MCPU="baseline"
 CACHE_BASENAME="zig+llvm+lld+clang-$TARGET-0.18.0-dev.92+1e1964473"
 PREFIX="$HOME/deps/$CACHE_BASENAME"
 ZIG="$PREFIX/bin/zig"
-SPIRV_TEST_EXECUTOR="$HOME/deps/zig-spirv-test-executor-20ed6f7"
+SPIRV_TEST_EXECUTOR="$HOME/deps/zig-spirv-test-executor-7af934d"
 
 export PATH="$HOME/deps/wasmtime-v50.0.0-x86_64-linux:$HOME/deps/qemu-linux-x86_64-11.1.1.1/bin:$HOME/local/bin:$PATH"
 
@@ -59,6 +59,7 @@ stage3-debug/bin/zig build install test docs \
   --search-prefix "$PREFIX" \
   --libc-runtimes "$HOME/deps/glibc-2.44-musl-1.2.6" \
   --test-timeout 12m \
+  -Dtest-runner-no-batch \
   -fqemu \
   -fwasmtime \
   -Dversion-string="$(stage3-debug/bin/zig version)" \

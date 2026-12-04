@@ -10,7 +10,7 @@ MCPU="baseline"
 CACHE_BASENAME="zig+llvm+lld+clang-$TARGET-0.18.0-dev.92+1e1964473"
 PREFIX="$HOME/deps/$CACHE_BASENAME"
 ZIG="$PREFIX/bin/zig"
-SPIRV_TEST_EXECUTOR="$HOME/deps/zig-spirv-test-executor-20ed6f7"
+SPIRV_TEST_EXECUTOR="$HOME/deps/zig-spirv-test-executor-7af934d"
 SPIRV_LOCK_DIR="${ZSF_LOCK_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/lock}/zig-spirv"
 
 export PATH="$HOME/local/bin:$PATH"
@@ -54,6 +54,7 @@ stage3-release/bin/zig build install test docs \
   --prefix stage4-release \
   --search-prefix "$PREFIX" \
   --test-timeout 4m \
+  -Dtest-runner-no-batch \
   -Dversion-string="$(stage3-release/bin/zig version)" \
   -Dtarget=$TARGET \
   -Dcpu=$MCPU \
