@@ -70,6 +70,9 @@ jobs:
   validate:
     needs: merge
     if: needs.merge.outputs.sha != ''
+    # validate.yml's release job asks for contents: write; it is skipped for this call (ref is set).
+    permissions:
+      contents: write
     uses: ./.github/workflows/validate.yml
     with:
       ref: ${{ needs.merge.outputs.sha }}
@@ -79,6 +82,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -89,6 +93,13 @@ jobs:
       # merges again.
       - name: Move main and parallel-sema to the tested merge
         run: git push origin "${{ needs.merge.outputs.sha }}:refs/heads/main" "${{ needs.merge.outputs.sha }}:refs/heads/parallel-sema"
+
+      # Pushes made with GITHUB_TOKEN start no workflows, but a dispatch does: validate.yml on
+      # `main` builds and tests once more and publishes the download (its release job).
+      - name: Release main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run validate.yml --repo "$GITHUB_REPOSITORY" --ref main
 
   report:
     needs: [merge, validate]
