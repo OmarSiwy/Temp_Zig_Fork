@@ -2022,7 +2022,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
         // otherwise be answered from the cache of a run without it, and analyze nothing.
         {
             const sema_config = options.sema_config;
-            if (sema_config.threads > 1 or sema_config.order != .default or
+            if (sema_config.threads > 1 or sema_config.order_independent or sema_config.order != .default or
                 sema_config.defer_every != 0 or sema_config.reproducible != null or
                 sema_config.name_hash_seed != 0)
             {
@@ -2032,6 +2032,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 };
                 cache.hash.addBytes("sema");
                 cache.hash.add(sema_config.threads);
+                cache.hash.add(sema_config.order_independent);
                 cache.hash.add(std.meta.activeTag(sema_config.order));
                 cache.hash.add(order_seed);
                 cache.hash.add(sema_config.defer_every);
