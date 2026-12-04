@@ -92,6 +92,9 @@ pending_codegen_jobs: std.atomic.Value(u32),
 /// Threading and ordering of semantic analysis, and the per-thread analysis state that used to
 /// live here (`analysis_in_progress`, `cur_sema_prog_node`, `cur_analysis_timer`). See issue #4.
 sema: SemaParallel.State,
+/// Held while `File.getSource` or `File.getTree` loads a file that `PerThread.updateFile` unloaded:
+/// several analysis threads can report errors in the same file at once.
+lazy_file_mutex: Io.Mutex = .init,
 
 /// Used by AstGen worker to load and store ZIR cache.
 global_zir_cache: Cache.Directory,
@@ -1102,6 +1105,13 @@ pub const File = struct {
     /// contents of the source file, assuming the stat has not changed since it was originally
     /// loaded.
     pub fn getSource(file: *File, zcu: *const Zcu) GetSourceError![:0]const u8 {
+        const mutex = &@constCast(zcu).lazy_file_mutex;
+        mutex.lockUncancelable(zcu.comp.io);
+        defer mutex.unlock(zcu.comp.io);
+        return file.getSourceLocked(zcu);
+    }
+
+    fn getSourceLocked(file: *File, zcu: *const Zcu) GetSourceError![:0]const u8 {
         const gpa = zcu.gpa;
         const io = zcu.comp.io;
 
@@ -1154,9 +1164,12 @@ pub const File = struct {
     /// parsed AST of the source file, assuming the stat has not changed since it was originally
     /// loaded.
     pub fn getTree(file: *File, zcu: *const Zcu) GetSourceError!*const Ast {
+        const mutex = &@constCast(zcu).lazy_file_mutex;
+        mutex.lockUncancelable(zcu.comp.io);
+        defer mutex.unlock(zcu.comp.io);
         if (file.tree) |*tree| return tree;
 
-        const source = try file.getSource(zcu);
+        const source = try file.getSourceLocked(zcu);
         file.tree = try .parse(zcu.gpa, source, .{ .mode = file.getMode() });
         return &file.tree.?;
     }
