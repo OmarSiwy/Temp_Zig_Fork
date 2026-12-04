@@ -7,21 +7,33 @@ choice are in the fork's issues #1 to #12.
 
 ## Getting the compiler
 
-With [Nix](https://nixos.org) and flakes enabled, on Linux:
+Each branch is one upstream Zig version with these changes applied. Pick the one your code is
+written for; nothing in your source has to change.
+
+| Upstream Zig | Branch | Flake reference |
+|---|---|---|
+| 0.17.1 (release) | `parallel-sema-0.17.1` | `github:OmarSiwy/Temp_Zig_Fork/parallel-sema-0.17.1` |
+| 0.18.0-dev.349+d924f83bf | `parallel-sema-0.18-d924f83bf` | `github:OmarSiwy/Temp_Zig_Fork/parallel-sema-0.18-d924f83bf` |
+| master at 7d78b5f | `parallel-sema` | `github:OmarSiwy/Temp_Zig_Fork/parallel-sema` |
+
+With [Nix](https://nixos.org) and flakes enabled, on x86_64 Linux (here for 0.17.1):
 
 ```sh
-nix run github:OmarSiwy/Temp_Zig_Fork -- build-exe --sema-threads=8 main.zig   # run it once
-nix shell github:OmarSiwy/Temp_Zig_Fork                                        # `zig` in this shell
-nix profile install github:OmarSiwy/Temp_Zig_Fork                              # install it
+nix run github:OmarSiwy/Temp_Zig_Fork/parallel-sema-0.17.1 -- build-exe main.zig   # run it once
+nix shell github:OmarSiwy/Temp_Zig_Fork/parallel-sema-0.17.1                       # `zig` in this shell
+nix profile install github:OmarSiwy/Temp_Zig_Fork/parallel-sema-0.17.1             # install it
 ```
 
 In another flake:
 
 ```nix
-inputs.zig-parallel.url = "github:OmarSiwy/Temp_Zig_Fork";
+inputs.zig-parallel.url = "github:OmarSiwy/Temp_Zig_Fork/parallel-sema-0.17.1";
 # then, for example in a dev shell:
 packages = [ inputs.zig-parallel.packages.${system}.default ];
 ```
+
+The released archive is linked against libraries in the Nix store, so without Nix, build the branch
+from source with CMake, as for upstream Zig.
 
 Do not let the input follow your own nixpkgs: the released compiler is linked against the libraries of
 the one pinned here.
