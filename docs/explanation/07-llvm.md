@@ -385,12 +385,12 @@ bounded by `-j` (`--thinlto-jobs`, `-OPT:lldltojobs`).
 
 ## Status of this part
 
-`doc/parallel-sema.md` still says of the LTO section: "none of it has been compiled or run;
-`test/lto/run.sh` is the check" (from commit `520709e2f0`). Later commits and README.md contradict that
-for at least part of it: README reports a measured 114 s ReleaseFast build with `-fllvm-split=thin`, and
-`test/parallel_all.sh` runs `test/lto/run.sh` in CI (with the Windows and WASI links skipped:
-`LTO_SKIP_CROSS=1`). Which rows of the LTO table have actually passed is not recorded in the files I
-read; treat that sentence in the doc as out of date rather than as a statement of which rows work.
+Until recently `doc/parallel-sema.md` said of the LTO section that "none of it has been compiled or
+run". That was written when the code was added (`520709e2f0`) and was out of date: the code is compiled
+in every build, README.md reports a measured 114 s ReleaseFast build with `-fllvm-split=thin`, and
+`test/parallel_all.sh` runs `test/lto/run.sh` in CI (with the Windows and WASI links skipped,
+`LTO_SKIP_CROSS=1`). The doc now says so. Which rows of the LTO table have passed in CI is not
+recorded in the files I read.
 
 Upstream's direction differs: it wants N threads building IR into one module (GitHub #20635), plans to
 delete `zig_llvm.cpp` (GitHub #25492), and has said splitting "isn't appropriate for release builds

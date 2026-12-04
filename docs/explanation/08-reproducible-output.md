@@ -100,9 +100,9 @@ whatever does not pass its check goes off again". Commit `fe7e2d7608` turned it 
 and Debug debug info still differ between runs (test/llvm_parts/run.sh)". That is
 `doc/remaining-gaps.md` item 3.1.
 
-Note: `doc/parallel-sema.md`'s flag table still says the default covers "`-ofmt=c` so far" and that
-the ELF path is "switched off until tested". The code says `elf2_static = true`, so that sentence is
-older than the code.
+Note: `doc/parallel-sema.md`'s flag table used to say the default covered "`-ofmt=c` so far" and that
+the ELF path was "switched off until tested", although the code says `elf2_static = true`. The doc now
+matches the code.
 
 ## The C backend
 

@@ -89,15 +89,17 @@ orders and 6 runs with 4 threads.
 
 | Flag | Effect |
 |---|---|
-| `-freproducible`, `-fno-reproducible` | Sort output at flush so every run writes the same bytes. Default: on where output would otherwise depend on thread timing (`--sema-threads` above 1, or `-fllvm-parts` above 1, which has that effect with one analysis thread too), the build is not incremental, and the output path supports it. That is `-ofmt=c` so far. Two more paths are written and switched off until they have been tested (`reproducible_enabled` in `src/Zcu/SemaParallel.zig`): the LLVM backend through LLD or the old Mach-O linker, and static, stripped, non-PIE executables from the new ELF linker. Asking for it elsewhere is an error. |
+| `-freproducible`, `-fno-reproducible` | Sort output at flush so every run writes the same bytes. Default: on where output would otherwise depend on thread timing (`--sema-threads` above 1, or `-fllvm-parts` above 1, which has that effect with one analysis thread too), the build is not incremental, and the output path supports it. That is `-ofmt=c`, and static, stripped, non-PIE executables from the new ELF linker with a self-hosted backend (`reproducible_enabled.elf2_static` in `src/Zcu/SemaParallel.zig`). Two more paths are written and switched off: the LLVM backend through LLD or the old Mach-O linker (`reproducible_enabled.llvm`; optimized IR and debug info still differ between runs), and dynamic output of the new ELF linker (`reproducible_enabled.elf2_dynamic`; never run with the switch on). Asking for it elsewhere is an error. |
 | `--name-hash-seed=N` | Changes the hashes in made-up names (difference 5). Only needed if the compiler reports that two different things got the same name. In later incremental updates it appends `_g<update>` to the new name instead of reporting. |
 | `-fllvm-parts=N` | LLVM: build N modules in parallel (at most 16). Debug compiles each to its own object file. ReleaseFast and ReleaseSafe join them, optimize the whole program as one module, then generate machine code in N parts in parallel. Executables and dynamic libraries only; not with `-femit-asm`, ReleaseSmall, `-fincremental`, fuzzing, `-fopt-bisect-limit` or a GPU target. A program with module-level assembly is joined and compiled as one module. Default 1. |
 | `-fllvm-split=codegen\|thin` | Where `-fllvm-parts` cuts the program in release modes. See "LTO and splitting". |
 
 ## LTO and splitting
 
-Status: this section says what the code is written to do. As of the commits that added it
-(branch `ps/finish`), none of it has been compiled or run; `test/lto/run.sh` is the check.
+Status: this code is compiled in every build of this branch. `test/lto/run.sh` checks every row of the
+table below; `test/parallel_all.sh` runs it in CI (`validate.yml`), with the Windows and WASI links
+left out (`LTO_SKIP_CROSS=1`) because the Windows LTO link fails with upstream Zig too. The README
+reports a measured ReleaseFast build of the Zig compiler with `-fllvm-split=thin`.
 
 `-fllvm-split` is what Zig does to its own code. `-flto` is what the linker does to everything,
 Zig, C and C++ alike, and needs LLD (ELF, COFF, Wasm; not Mach-O). `-flto` selects the LLVM
