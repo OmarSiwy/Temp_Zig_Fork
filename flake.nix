@@ -16,7 +16,7 @@
         in fs.toSource {
           root = ./.;
           fileset = fs.unions [
-            ./src ./lib ./stage1 ./cmake ./test ./tools ./doc/langref.html.in ./doc/langref
+            ./src ./lib ./stage1 ./cmake ./test ./tools ./doc/langref.html.in ./doc/langref ./doc/build ./doc/build.html.in
             ./bootstrap.c ./build.zig ./build.zig.zon ./CMakeLists.txt ./LICENSE ./README.md
           ];
         };
