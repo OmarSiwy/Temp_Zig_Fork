@@ -855,7 +855,7 @@ ZIG_EXTERN_C bool ZigLLVMThinLink(LLVMTargetMachineRef targ_machine_ref, const c
     conf.OptLevel = 3;
     conf.PTO.LoopUnrolling = true;
     conf.PTO.SLPVectorization = true;
-    conf.PTO.LoopVectorization = true;
+    conf.PTO.LoopVectorization = false; // as in ZigLLVMTargetMachineEmitToFile: llvm issue 186922
     conf.PTO.LoopInterleaving = true;
     conf.PTO.MergeFunctions = true;
     conf.DisableVerify = !assertions_on;
