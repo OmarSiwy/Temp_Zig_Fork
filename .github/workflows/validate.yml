@@ -77,8 +77,19 @@ jobs:
               ref="$(nix build --no-link --print-out-paths --inputs-from . "$REFERENCE_ZIG_PKG")/bin/zig"
               echo "reference: $("$ref" version)"
           fi
-          LTO_SKIP_CROSS=1 test/parallel_all.sh "$PWD/result/bin/zig" ${ref:+"$ref"}
+          # The checks' logs land under TMPDIR, so that a failure can be uploaded below.
+          mkdir -p "$RUNNER_TEMP/logs"
+          TMPDIR="$RUNNER_TEMP/logs" LTO_SKIP_CROSS=1 test/parallel_all.sh "$PWD/result/bin/zig" ${ref:+"$ref"}
         env:
           # A stock compiler of the same upstream version, whose default output must have the same
           # bytes. Empty where nixpkgs has none.
           REFERENCE_ZIG_PKG: "nixpkgs#zig_0_17"
+
+      - name: Upload the logs of the checks
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: parallel-all-logs
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: ignore
+          retention-days: 14
