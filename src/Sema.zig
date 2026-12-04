@@ -8559,7 +8559,11 @@ pub fn handleExternLibName(
                 .{ lib_name, lib_name },
             );
         }
-        comp.addLinkLib(lib_name) catch |err| {
+        // `comp.windows_libs` is shared by the analysis threads (issue #4).
+        Zcu.SemaParallel.lockSide(zcu);
+        const add_result = comp.addLinkLib(lib_name);
+        Zcu.SemaParallel.unlockSide(zcu);
+        add_result catch |err| {
             return sema.fail(block, src_loc, "unable to add link lib '{s}': {s}", .{
                 lib_name, @errorName(err),
             });
