@@ -110,7 +110,7 @@
             "-DZIG_TARGET_MCPU=baseline"
             "-DZIG_STATIC_ZLIB=OFF"
             # The language reference runs about 300 examples and is not needed to use the compiler.
-            "-DZIG_EXTRA_BUILD_ARGS=-Dno-langref"
+            "-DZIG_EXTRA_BUILD_ARGS=-Dno-langref;-Dno-build-docs"
           ];
           postPatch = patchEnvPath pkgs;
           preBuild = ''
