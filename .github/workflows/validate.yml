@@ -9,7 +9,7 @@ name: validate
 
 on:
   push:
-    branches: ["parallel-sema", "parallel-sema-*"]
+    branches: ["main", "parallel-sema", "parallel-sema-*"]
     paths-ignore: ["doc/**", "**/*.md", ".github/workflows/macho-repro.yml"]
   pull_request:
   workflow_dispatch:
@@ -85,6 +85,23 @@ jobs:
           # bytes. Empty where nixpkgs has none.
           REFERENCE_ZIG_PKG: "nixpkgs#zig_0_17"
 
+      # What users download: the same archive as ci/release.sh, with the source id it belongs to.
+      - name: Pack the compiler
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          tar -C "$(readlink -f result)" --sort=name --owner=0 --group=0 --mtime=@1 --transform "s,^\.,zig," -cf - . |
+              xz -T0 -6 > "$RUNNER_TEMP/dist/zig-x86_64-linux.tar.xz"
+          nix eval --raw .#sourceId.x86_64-linux > "$RUNNER_TEMP/dist/source"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: compiler-x86_64-linux
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload the logs of the checks
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -93,3 +110,47 @@ jobs:
           path: ${{ runner.temp }}/logs
           if-no-files-found: ignore
           retention-days: 14
+
+  # Publishes the tested compiler as a GitHub release and points prebuilt.json at it, so that
+  # `nix build github:OmarSiwy/Temp_Zig_Fork/<branch>` downloads it instead of building. Only for
+  # `main` and the version branches: `parallel-sema` mirrors `main` (sync-upstream.yml moves it).
+  release:
+    needs: validate
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/parallel-sema-'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.ref }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: compiler-x86_64-linux
+          path: dist
+
+      - name: Publish the release and update prebuilt.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          file=zig-x86_64-linux.tar.xz
+          source=$(cat dist/source)
+          tag="zig-${source%%-*}"
+          branch=${GITHUB_REF#refs/heads/}
+          gh release view "$tag" >/dev/null 2>&1 ||
+              gh release create "$tag" --prerelease --target "$GITHUB_SHA" \
+                  --title "Compiler for $branch at ${GITHUB_SHA:0:10}" \
+                  --notes "Built and tested by validate.yml ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Used by flake.nix through prebuilt.json."
+          gh release upload "$tag" "dist/$file" --clobber
+          hash="sha256-$(openssl dgst -sha256 -binary "dist/$file" | base64 -w0)"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/$file"
+          jq --arg source "$source" --arg hash "$hash" --arg url "$url" \
+              '.["x86_64-linux"] = {source: $source, hash: $hash, url: $url}' prebuilt.json > prebuilt.new
+          mv prebuilt.new prebuilt.json
+          if git diff --quiet prebuilt.json; then echo "prebuilt.json already points at $tag"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qm "Use the released compiler for x86_64-linux ($tag)" prebuilt.json
+          # prebuilt.json is not part of the source id, so a commit pushed meanwhile can be rebased onto.
+          git push origin "HEAD:$branch" || { git pull -q --rebase origin "$branch" && git push origin "HEAD:$branch"; }
