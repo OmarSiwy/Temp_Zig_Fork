@@ -133,6 +133,17 @@ find_tool() {
 bcanalyzer=$(find_tool llvm-bcanalyzer)
 objdump=$(find_tool objdump llvm-objdump)
 nm=$(find_tool nm llvm-nm)
+objcopy=$(find_tool objcopy llvm-objcopy)
+
+# $1, $2: executables. Same bytes once the compiler's version string (.comment) and the build id,
+# which hashes it, are left out: the reference is another build of Zig.
+same_as_reference() {
+    if [ -z "$objcopy" ]; then cmp -s "$1" "$2"; return; fi
+    for f in "$1" "$2"; do
+        "$objcopy" --remove-section=.comment --remove-section=.note.gnu.build-id "$f" "$f.cmp" || return 1
+    done
+    cmp -s "$1.cmp" "$2.cmp"
+}
 
 # 1. One part: every mode builds, runs and prints the same, and nothing changed against the reference.
 if ! build "$zig" build-exe "$tmp/exe" -ODebug -fno-lto "$parts/main.zig" || ! "$tmp/exe" 2>"$tmp/expected"; then
@@ -152,7 +163,7 @@ for lto in none full thin; do
         [ -n "$ref" ] || continue
         cp "$tmp/exe" "$tmp/exe.new"
         if build "$ref" build-exe "$tmp/exe" -O$mode -fstrip "$(lto_flag $lto)" "$parts/main.zig" &&
-            cmp -s "$tmp/exe" "$tmp/exe.new"; then
+            same_as_reference "$tmp/exe" "$tmp/exe.new"; then
             ok "$label: same bytes as the reference"
         else
             bad "$label: differs from the reference"
