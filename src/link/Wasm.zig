@@ -1361,7 +1361,7 @@ pub const GlobalImport = extern struct {
             };
         }
 
-        pub fn name(r: Resolution, wasm: *const Wasm, buf: []u8) ?[]const u8 {
+        pub fn name(r: Resolution, wasm: *const Wasm, buf: *link.MadeUpNameBuffer) Allocator.Error!?[]const u8 {
             return switch (unpack(r, wasm)) {
                 .unresolved => unreachable,
                 .__heap_base => @tagName(Unpacked.__heap_base),
@@ -1371,7 +1371,7 @@ pub const GlobalImport = extern struct {
                 .__tls_base => @tagName(Unpacked.__tls_base),
                 .__tls_size => @tagName(Unpacked.__tls_size),
                 .object_global => |i| i.name(wasm).slice(wasm),
-                inline .uav_obj, .uav_exe => |i| std.mem.print(buf, "__anon_{d}", .{i}) catch unreachable,
+                inline .uav_obj, .uav_exe => |i| try link.uavName(wasm.base.comp.zcu.?, buf, @backingInt(i), i.key(wasm).*),
                 .nav_obj => |i| i.name(wasm),
                 .nav_exe => |i| i.name(wasm),
             };
@@ -1976,7 +1976,7 @@ pub const ObjectDataImport = extern struct {
             };
         }
 
-        pub fn name(r: Resolution, wasm: *const Wasm, buf: []u8) []const u8 {
+        pub fn name(r: Resolution, wasm: *const Wasm, buf: *link.MadeUpNameBuffer) Allocator.Error![]const u8 {
             return switch (unpack(r, wasm)) {
                 .unresolved => unreachable,
                 .object => |i| i.ptr(wasm).name.slice(wasm),
@@ -1988,7 +1988,7 @@ pub const ObjectDataImport = extern struct {
                 .__heap_base => @tagName(.__heap_base),
                 .__heap_end => @tagName(.__heap_end),
                 .__wasm_first_page_end => @tagName(.__wasm_first_page_end),
-                inline .uav_exe, .uav_obj => |i| std.mem.print(buf, "__anon_{d}", .{i}) catch unreachable,
+                inline .uav_exe, .uav_obj => |i| try link.uavName(wasm.base.comp.zcu.?, buf, @backingInt(i), i.key(wasm).*),
                 inline .nav_exe, .nav_obj => |i| i.name(wasm),
             };
         }

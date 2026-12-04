@@ -5,11 +5,16 @@ comptime {
 }
 
 var target_registry_mutex: std.Io.Mutex = .init;
+/// Registering a target again writes to the registry, which other threads may be reading by then.
+/// Guarded by `target_registry_mutex`.
+var last_initialized: ?std.Target.Cpu.Arch = null;
 pub fn initializeLLVMTarget(io: Io, arch: std.Target.Cpu.Arch) void {
     // Repeated initialization is safe, as targets which have already been registered will be skipped.
     // It is however the client's responsibility to synchronize registry access.
     target_registry_mutex.lockUncancelable(io);
     defer target_registry_mutex.unlock(io);
+    if (last_initialized == arch) return;
+    last_initialized = arch;
 
     switch (arch) {
         .aarch64, .aarch64_be => {
@@ -241,40 +246,64 @@ pub fn loadGeneratedBitcode(
     return .{ context, module };
 }
 
-pub const EmitOptions = struct {
-    llvm_triple: [:0]const u8,
-    bin_path: ?[:0]const u8,
-    asm_path: ?[:0]const u8,
-    opt_ir_path: ?[:0]const u8,
-    opt_bc_path: ?[:0]const u8,
+/// What the modules given to `loadGeneratedParts` are.
+pub const PartsScope = enum {
+    /// All parts of the ZCU. The symbols they shared become internal to the joined module.
+    whole,
+    /// One part of several. Other parts refer to its symbols, which stay as they are.
+    one_part,
 };
-pub fn emit(
-    comp: *Compilation,
-    context: *bindings.Context,
-    module: *bindings.Module,
-    options: EmitOptions,
-) link.Error!void {
-    const diags = &comp.link_diags;
-    const target = comp.getTarget();
 
-    const emit_asm_msg = options.asm_path orelse "(none)";
-    const emit_bin_msg = options.bin_path orelse "(none)";
-    const opt_llvm_ir_msg = options.opt_ir_path orelse "(none)";
-    const opt_llvm_bc_msg = options.opt_bc_path orelse "(none)";
-    std.log.scoped(.codegen).debug("emit LLVM object asm={s} bin={s} ir={s} bc={s}", .{
-        emit_asm_msg, emit_bin_msg, opt_llvm_ir_msg, opt_llvm_bc_msg,
-    });
+/// Like `loadGeneratedBitcode`, for the modules of a build with several LLVM parts. The result is one
+/// module whose order of functions and globals does not depend on thread timing.
+pub fn loadGeneratedParts(
+    comp: *Compilation,
+    bitcodes: []const []const u32,
+    scope: PartsScope,
+) link.Error!struct { *bindings.Context, *bindings.Module } {
+    switch (scope) {
+        .whole => {},
+        .one_part => assert(bitcodes.len == 1),
+    }
+    initializeLLVMTarget(comp.io, comp.getTarget().cpu.arch);
+
+    const gpa = comp.gpa;
+    const ptrs = try gpa.alloc([*]const u8, bitcodes.len);
+    defer gpa.free(ptrs);
+    const lens = try gpa.alloc(usize, bitcodes.len);
+    defer gpa.free(lens);
+    for (ptrs, lens, bitcodes) |*ptr, *len, bitcode| {
+        ptr.* = @ptrCast(bitcode.ptr);
+        len.* = bitcode.len * 4;
+    }
+
+    const context: *bindings.Context = .create();
+    errdefer context.dispose();
+    context.enableBrokenDebugInfoCheck();
+
+    var module: *bindings.Module = undefined;
+    var error_message: [*:0]const u8 = undefined;
+    if (context.linkParts(ptrs.ptr, lens.ptr, bitcodes.len, scope == .whole, &module, &error_message)) {
+        defer bindings.disposeMessage(error_message);
+        return comp.link_diags.fail("failed to join {d} LLVM parts: {s}", .{ bitcodes.len, error_message });
+    }
+    if (context.getBrokenDebugInfo()) return comp.link_diags.fail("Failed to parse bitcode", .{});
+
+    return .{ context, module };
+}
+
+/// The target machine of the root module, as `emit` and `thinLink` need it. Owned by the caller.
+fn createTargetMachine(comp: *Compilation, llvm_triple: [:0]const u8) link.Error!*bindings.TargetMachine {
+    const target = comp.getTarget();
 
     var llvm_target: *bindings.Target = undefined;
     var error_message: [*:0]const u8 = undefined;
-    if (bindings.Target.getFromTriple(options.llvm_triple, &llvm_target, &error_message).toBool()) {
+    if (bindings.Target.getFromTriple(llvm_triple, &llvm_target, &error_message).toBool()) {
         defer bindings.disposeMessage(error_message);
-        return diags.fail("LLVM failed to parse '{s}': {s}", .{ options.llvm_triple, error_message });
+        return comp.link_diags.fail("LLVM failed to parse '{s}': {s}", .{ llvm_triple, error_message });
     }
 
-    const optimize_mode = comp.root_mod.optimize_mode;
-
-    const opt_level: bindings.CodeGenOptLevel = if (optimize_mode == .debug)
+    const opt_level: bindings.CodeGenOptLevel = if (comp.root_mod.optimize_mode == .debug)
         .None
     else
         .Aggressive;
@@ -295,9 +324,9 @@ pub fn emit(
         .large => .Large,
     };
 
-    var target_machine = bindings.TargetMachine.create(
+    return bindings.TargetMachine.create(
         llvm_target,
-        options.llvm_triple,
+        llvm_triple,
         if (target.cpu.model.llvm_name) |s| s.ptr else null,
         comp.root_mod.resolved_target.llvm_cpu_features.?,
         opt_level,
@@ -309,6 +338,93 @@ pub fn emit(
         if (target_util.llvmMachineAbi(target)) |s| s.ptr else null,
         target_util.useEmulatedTls(target),
     );
+}
+
+pub const ThinLinkOptions = struct {
+    llvm_triple: [:0]const u8,
+    /// One thin module per part, written by `emit` with `EmitOptions.thin`.
+    in_paths: []const [:0]const u8,
+    /// Receives one object file per part.
+    out_paths: []const [:0]const u8,
+    /// The names of the symbols that code outside the parts may refer to: the exports of the ZCU.
+    keep: []const [:0]const u8,
+};
+
+/// The thin link of `-fllvm-split=thin` (issue #9): reads the summary of every part, decides what
+/// each part imports from the others, then optimizes and compiles the parts in parallel, on at most
+/// `-j` threads. A linker does this for `-flto=thin`; here it gives object files for any linker.
+pub fn thinLink(comp: *Compilation, options: ThinLinkOptions) link.Error!void {
+    const n = options.in_paths.len;
+    assert(n > 1);
+    assert(options.out_paths.len == n);
+    const gpa = comp.gpa;
+    initializeLLVMTarget(comp.io, comp.getTarget().cpu.arch);
+
+    const target_machine = try createTargetMachine(comp, options.llvm_triple);
+    defer target_machine.dispose();
+
+    const ptrs = try gpa.alloc([*:0]const u8, 2 * n + options.keep.len);
+    defer gpa.free(ptrs);
+    const in_ptrs = ptrs[0..n];
+    const out_ptrs = ptrs[n..][0..n];
+    const keep_ptrs = ptrs[2 * n ..];
+    for (in_ptrs, options.in_paths) |*dst, src| dst.* = src.ptr;
+    for (out_ptrs, options.out_paths) |*dst, src| dst.* = src.ptr;
+    for (keep_ptrs, options.keep) |*dst, src| dst.* = src.ptr;
+
+    var error_message: [*:0]const u8 = undefined;
+    if (target_machine.thinLink(
+        in_ptrs.ptr,
+        out_ptrs.ptr,
+        n,
+        keep_ptrs.ptr,
+        keep_ptrs.len,
+        comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic,
+        // As in `emit`: LLVM's RISC-V backend enables the machine outliner, which miscompiles.
+        !comp.getTarget().cpu.arch.isRISCV(),
+        std.math.lossyCast(c_uint, comp.thread_limit),
+        &error_message,
+    )) {
+        defer bindings.disposeMessage(error_message);
+        return comp.link_diags.fail("LLVM failed to thin link {d} parts: {s}", .{ n, error_message });
+    }
+}
+
+pub const EmitOptions = struct {
+    llvm_triple: [:0]const u8,
+    /// More than one path: after whole-module optimization, split the module this many ways and
+    /// generate the objects in parallel (issue #9). `asm_path` must be null in that case.
+    bin_paths: []const [:0]const u8,
+    asm_path: ?[:0]const u8,
+    opt_ir_path: ?[:0]const u8,
+    opt_bc_path: ?[:0]const u8,
+    /// Write `bin_paths[0]` as a thin module instead: bitcode after the ThinLTO pre-link pipeline,
+    /// with the summary that lets other modules import from it. For one part of a build with
+    /// several LLVM parts (issue #9), whatever `-flto` says.
+    thin: bool = false,
+};
+pub fn emit(
+    comp: *Compilation,
+    context: *bindings.Context,
+    module: *bindings.Module,
+    options: EmitOptions,
+) link.Error!void {
+    const diags = &comp.link_diags;
+    const target = comp.getTarget();
+
+    const emit_asm_msg = options.asm_path orelse "(none)";
+    const bin_path: ?[:0]const u8 = if (options.bin_paths.len == 1) options.bin_paths[0] else null;
+    const emit_bin_msg = if (options.bin_paths.len > 0) options.bin_paths[0] else "(none)";
+    const opt_llvm_ir_msg = options.opt_ir_path orelse "(none)";
+    const opt_llvm_bc_msg = options.opt_bc_path orelse "(none)";
+    std.log.scoped(.codegen).debug("emit LLVM object asm={s} bin={s} ir={s} bc={s}", .{
+        emit_asm_msg, emit_bin_msg, opt_llvm_ir_msg, opt_llvm_bc_msg,
+    });
+
+    const optimize_mode = comp.root_mod.optimize_mode;
+
+    var error_message: [*:0]const u8 = undefined;
+    var target_machine = try createTargetMachine(comp, options.llvm_triple);
     errdefer target_machine.dispose();
 
     if (comp.llvm_opt_bisect_limit >= 0) {
@@ -323,7 +439,7 @@ pub fn emit(
         .is_small = optimize_mode == .small,
         .time_report_out = null, // set below to make sure it's only set for a single `emitToFile`
         .tsan = comp.config.any_sanitize_thread,
-        .lto = switch (comp.config.lto) {
+        .lto = if (options.thin) .ThinPreLink else switch (comp.config.lto) {
             .none => .None,
             .thin => .ThinPreLink,
             .full => .FullPreLink,
@@ -333,7 +449,7 @@ pub fn emit(
         // though it's clearly not ready and produces multiple miscompilations in our std tests.
         .allow_machine_outliner = !target.cpu.arch.isRISCV(),
         .asm_filename = null,
-        .bin_filename = if (options.bin_path) |x| x.ptr else null,
+        .bin_filename = if (bin_path) |x| x.ptr else null,
         .llvm_ir_filename = if (options.opt_ir_path) |x| x.ptr else null,
         .bitcode_filename = if (options.opt_bc_path) |x| x.ptr else null,
 
@@ -364,8 +480,13 @@ pub fn emit(
             .TraceStores = false,
             .CollectControlFlow = false,
         },
+        .thin_summary = options.thin,
     };
-    if (options.asm_path != null and options.bin_path != null) {
+    if (options.thin) {
+        assert(options.bin_paths.len == 1);
+        assert(options.asm_path == null);
+    }
+    if (options.asm_path != null and bin_path != null) {
         if (target_machine.emitToFile(module, &error_message, &lowered_options)) {
             defer bindings.disposeMessage(error_message);
             return diags.fail("LLVM failed to emit bin={s} ir={s}: {s}", .{
@@ -378,7 +499,19 @@ pub fn emit(
     }
     if (comp.time_report) |_| lowered_options.time_report_out = &time_report_c_str;
     lowered_options.asm_filename = if (options.asm_path) |x| x.ptr else null;
-    if (target_machine.emitToFile(module, &error_message, &lowered_options)) {
+    if (options.bin_paths.len > 1) {
+        assert(options.asm_path == null); // `Compilation.llvmPartCount`
+        const paths = try comp.gpa.alloc([*:0]const u8, options.bin_paths.len);
+        defer comp.gpa.free(paths);
+        for (paths, options.bin_paths) |*dst, src| dst.* = src.ptr;
+        const jobs = std.math.lossyCast(c_uint, comp.thread_limit);
+        if (target_machine.emitSplit(module, &error_message, &lowered_options, paths.ptr, paths.len, jobs)) {
+            defer bindings.disposeMessage(error_message);
+            return diags.fail("LLVM failed to emit {d} parts ir={s} bc={s}: {s}", .{
+                paths.len, opt_llvm_ir_msg, opt_llvm_bc_msg, error_message,
+            });
+        }
+    } else if (target_machine.emitToFile(module, &error_message, &lowered_options)) {
         defer bindings.disposeMessage(error_message);
         return diags.fail("LLVM failed to emit asm={s} bin={s} ir={s} bc={s}: {s}", .{
             emit_asm_msg, emit_bin_msg, opt_llvm_ir_msg, opt_llvm_bc_msg, error_message,

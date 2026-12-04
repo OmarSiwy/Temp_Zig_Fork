@@ -37,6 +37,7 @@ const Module = @import("Module.zig");
 test {
     _ = @import("codegen.zig");
     _ = link.MappedFile;
+    _ = Zcu.SemaParallel;
 }
 
 const thread_stack_size = 60 << 20;
@@ -542,7 +543,22 @@ const compile_usage =
     \\  -h, --help                Print this help and exit
     \\  --color [auto|off|on]     Enable or disable colored error messages
     \\  -j<N>                     Limit concurrent jobs (default is to use all CPU cores)
+    \\  --sema-threads=<N>        Analyze on up to N threads (default: -j minus 1, at most 8).
+    \\                            1 is upstream's serial path. Results can differ
+    \\                            from one thread only as listed in doc/parallel-sema.md
+    \\  --name-hash-seed=<N>      With --sema-threads or -fllvm-parts above 1, change the hashes in
+    \\                            names made up by the compiler, to resolve a name clash
     \\  -fincremental             Enable incremental compilation
+    \\  -fllvm-parts=<N>          With LLVM, build N modules in parallel, and generate machine
+    \\                            code in parallel. Release modes still optimize the program as
+    \\                            one module (exe and dynamic lib only)
+    \\  -fllvm-split=[mode]       Where -fllvm-parts splits in release modes
+    \\    codegen                 (default) After the program was optimized as one module
+    \\    thin                    Before: each part is optimized with ThinLTO importing
+    \\                            from the others (the default with -flto=thin)
+    \\  -freproducible            With --sema-threads above 1, sort output so that every run
+    \\                            writes the same bytes (default where supported)
+    \\  -fno-reproducible         Keep output in arrival order
     \\  -fno-incremental          Disable incremental compilation
     \\  -femit-bin[=path]         (default) Output machine code
     \\  -fno-emit-bin             Do not output machine code
@@ -807,6 +823,17 @@ const compile_usage =
     \\  --debug-rt[=mode]            Build compiler runtime libraries with [mode] optimization
     \\                               (debug if [=mode] is omitted)
     \\  --debug-incremental          Enable incremental compilation debug features
+    \\  --debug-sema-order=[order]   Pick ready analysis units in [order]: default, reverse,
+    \\                               or shuffle:<seed>. Results must not depend on it
+    \\  --debug-defer-every=[n]      Retry every n-th analysis unit on one thread at the end
+    \\  --debug-sema-stats           Print per-kind analysis counters after each update
+    \\  --debug-parallel-update-min=[n]  Use analysis threads on a later incremental update
+    \\                               only if at least n units are outdated (default 256)
+    \\  --debug-reify-hash-collide   Give all reified types the same hash, to test the check
+    \\                               that Debug compilers have against that
+    \\  --debug-llvm-name-clash      With -fllvm-parts above 1, give two LLVM symbols one name
+    \\                               when the parts are flushed, to test that this is an error
+    \\                               and that no output is written
     \\
 ;
 
@@ -934,6 +961,24 @@ fn buildOutputType(
     var listen: Listen = .none;
     var debug_compile_errors = false;
     var debug_incremental = false;
+    var sema_config: Zcu.SemaParallel.Config = .{};
+    // Without `--sema-threads` or `ZIG_SEMA_THREADS`, the thread count follows `-j`.
+    var sema_threads_set = false;
+    var llvm_parts: u32 = 1;
+    var llvm_split: ?Compilation.LlvmSplit = null;
+    // Lets test harnesses run every compilation with threads without changing their command
+    // lines. The flags below override it.
+    if (environ_map.get("ZIG_SEMA_THREADS")) |str| {
+        sema_config.threads = std.fmt.parseUnsigned(u32, str, 10) catch 1;
+        if (sema_config.threads < 1) sema_config.threads = 1;
+        sema_threads_set = true;
+    }
+    if (environ_map.get("ZIG_LLVM_PARTS")) |str| {
+        llvm_parts = @max(1, std.fmt.parseUnsigned(u32, str, 10) catch 1);
+    }
+    if (environ_map.get("ZIG_SEMA_PARALLEL_UPDATE_MIN")) |str| {
+        sema_config.parallel_update_min = std.fmt.parseUnsigned(u32, str, 10) catch 256;
+    }
     var verbose_link = (native_os != .wasi or builtin.link_libc) and
         EnvVar.ZIG_VERBOSE_LINK.isSet(environ_map);
     var verbose_cc = (native_os != .wasi or builtin.link_libc) and
@@ -1237,6 +1282,42 @@ fn buildOutputType(
                         color = stringToEnum(Color, next_arg) orelse {
                             fatal("expected [auto|on|off] after --color, found {q}", .{next_arg});
                         };
+                    } else if (mem.cutPrefix(u8, arg, "--sema-threads=")) |str| {
+                        sema_config.threads = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
+                            fatal("unable to parse --sema-threads {q}: {t}", .{ str, err });
+                        };
+                        if (sema_config.threads < 1) fatal("--sema-threads must be at least 1", .{});
+                        sema_threads_set = true;
+                    } else if (mem.cutPrefix(u8, arg, "--debug-sema-order=")) |str| {
+                        sema_config.order = Zcu.SemaParallel.Order.parse(str) orelse {
+                            fatal("expected default, reverse or shuffle:<seed> after --debug-sema-order=, found {q}", .{str});
+                        };
+                    } else if (mem.cutPrefix(u8, arg, "--debug-defer-every=")) |str| {
+                        sema_config.defer_every = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
+                            fatal("unable to parse --debug-defer-every {q}: {t}", .{ str, err });
+                        };
+                    } else if (mem.eql(u8, arg, "--debug-sema-stats")) {
+                        sema_config.stats = true;
+                    } else if (mem.eql(u8, arg, "--debug-reify-hash-collide")) {
+                        if (build_options.enable_debug_extensions and builtin.mode == .debug) {
+                            sema_config.reify_hash_collide = true;
+                        } else {
+                            warn("Zig was compiled without debug extensions or not in Debug mode. --debug-reify-hash-collide has no effect.", .{});
+                        }
+                    } else if (mem.eql(u8, arg, "--debug-llvm-name-clash")) {
+                        if (build_options.enable_debug_extensions) {
+                            sema_config.llvm_name_clash = true;
+                        } else {
+                            warn("Zig was compiled without debug extensions. --debug-llvm-name-clash has no effect.", .{});
+                        }
+                    } else if (mem.cutPrefix(u8, arg, "--name-hash-seed=")) |str| {
+                        sema_config.name_hash_seed = std.fmt.parseUnsigned(u64, str, 10) catch |err| {
+                            fatal("unable to parse --name-hash-seed {q}: {t}", .{ str, err });
+                        };
+                    } else if (mem.cutPrefix(u8, arg, "--debug-parallel-update-min=")) |str| {
+                        sema_config.parallel_update_min = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
+                            fatal("unable to parse --debug-parallel-update-min {q}: {t}", .{ str, err });
+                        };
                     } else if (mem.cutPrefix(u8, arg, "-j")) |str| {
                         const num = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
                             fatal("unable to parse jobs count {q}: {t}", .{ str, err });
@@ -1485,6 +1566,18 @@ fn buildOutputType(
                         } else {
                             warn("Zig was compiled without debug extensions. --debug-incremental has no effect.", .{});
                         }
+                    } else if (mem.cutPrefix(u8, arg, "-fllvm-parts=")) |str| {
+                        llvm_parts = std.fmt.parseUnsigned(u32, str, 10) catch |err| {
+                            fatal("unable to parse -fllvm-parts {q}: {t}", .{ str, err });
+                        };
+                        if (llvm_parts < 1) fatal("-fllvm-parts must be at least 1", .{});
+                    } else if (mem.cutPrefix(u8, arg, "-fllvm-split=")) |str| {
+                        llvm_split = std.meta.stringToEnum(Compilation.LlvmSplit, str) orelse
+                            fatal("expected codegen or thin after -fllvm-split=, found {q}", .{str});
+                    } else if (mem.eql(u8, arg, "-freproducible")) {
+                        sema_config.reproducible = true;
+                    } else if (mem.eql(u8, arg, "-fno-reproducible")) {
+                        sema_config.reproducible = false;
                     } else if (mem.eql(u8, arg, "-fincremental")) {
                         dev.check(.incremental);
                         create_module.opts.incremental = true;
@@ -3552,10 +3645,16 @@ fn buildOutputType(
     };
 
     const thread_limit = @min(
-        @max(n_jobs orelse std.Thread.getCpuCount() catch 1, 1),
+        // With `ZIG_SEMA_THREADS` and no `-j`, allow at least one id per analysis thread plus
+        // the linker's, so that test harnesses actually exercise the workers (#10).
+        @max(n_jobs orelse cpus: {
+            const cpus = std.Thread.getCpuCount() catch 1;
+            break :cpus if (sema_config.threads > 1) @max(cpus, sema_config.threads + 1) else cpus;
+        }, 1),
         std.math.maxInt(Zcu.PerThread.IdBacking),
     );
     try setThreadLimit(arena, thread_limit);
+    if (!sema_threads_set) sema_config.threads = autoSemaThreads(thread_limit);
 
     for (create_module.c_source_files.items) |*src| {
         dev.check(.c_compiler);
@@ -3616,6 +3715,27 @@ fn buildOutputType(
     };
 
     const incremental = create_module.resolved_options.incremental;
+    // With one analysis thread and one LLVM part, output is in upstream's order, which is fixed.
+    const timing_dependent = sema_config.threads > 1 or
+        (create_module.resolved_options.use_llvm and llvm_parts > 1);
+    if (sema_config.reproducible == true and timing_dependent) {
+        if (!Zcu.SemaParallel.reproducibleSupported(&create_module.resolved_options, target.ofmt)) {
+            fatal("-freproducible with --sema-threads or -fllvm-parts above 1 is not implemented for " ++
+                "this output yet (-ofmt={t}); see Zcu.SemaParallel.reproducibleSupported (issue #12)", .{target.ofmt});
+        }
+        if (incremental) fatal("-freproducible cannot be combined with -fincremental (issue #12)", .{});
+    }
+    // `-fllvm-split` is what Zig does to its own code, `-flto` is what the linker does to everything
+    // (fork issue #9). Full LTO optimizes one module, and `-flto=thin` needs one thin module per part.
+    if (llvm_split) |split| switch (create_module.resolved_options.lto) {
+        .none => {},
+        .full => if (split == .thin) {
+            fatal("-flto=full and -fllvm-split=thin contradict each other: full LTO optimizes the program as one module", .{});
+        },
+        .thin => if (split == .codegen and llvm_parts > 1) {
+            fatal("-flto=thin with -fllvm-parts above 1 gives the linker one thin module per part, which -fllvm-split=codegen contradicts", .{});
+        },
+    };
     if (debug_incremental and !incremental) {
         fatal("--debug-incremental requires -fincremental", .{});
     }
@@ -3746,6 +3866,9 @@ fn buildOutputType(
         .subsystem = subsystem,
         .debug_compile_errors = debug_compile_errors,
         .debug_incremental = debug_incremental,
+        .sema_config = sema_config,
+        .llvm_parts = llvm_parts,
+        .llvm_split = llvm_split,
         .enable_link_snapshots = enable_link_snapshots,
         .install_name = install_name,
         .entitlements = if (entitlements) |p| .initCwd(p) else null,
@@ -4314,6 +4437,7 @@ fn createModule(
             error.LldIncompatibleObjectFormat => fatal("using LLD to link {s} files is unsupported", .{@tagName(target.ofmt)}),
             error.LldIncompatibleWithSelfHostedBackend => fatal("self-hosted backends do not support linking with LLD", .{}),
             error.LtoRequiresLld => fatal("LTO requires using LLD", .{}),
+            error.LtoRequiresLlvmBackend => fatal("LTO requires the LLVM backend, which -fno-llvm or a compiler built without LLVM rules out", .{}),
             error.SanitizeThreadRequiresLibCpp => fatal("thread sanitization is (for now) implemented in C++, so it requires linking libc++", .{}),
             error.LibCRequiresLibUnwind => fatal("libc of the specified target requires linking libunwind", .{}),
             error.LibCppRequiresLibUnwind => fatal("libc++ requires linking libunwind", .{}),
@@ -4594,7 +4718,7 @@ fn serveUpdateResults(s: *Server, comp: *Compilation) !void {
             .files_len = @intCast(files.count()),
             .decls_len = decls_len,
             .flags = .{
-                .use_llvm = comp.zcu != null and comp.zcu.?.llvm_object != null,
+                .use_llvm = comp.zcu != null and comp.zcu.?.llvm_parts.len != 0,
             },
         };
 
@@ -5029,6 +5153,17 @@ fn jitCmd(
     return jitCmdInner(gpa, arena, io, args, environ_map, root_prog_node, thread_limit, options);
 }
 
+/// The default of `--sema-threads`: one id is left for the linker, and past 8 threads the
+/// compiler's own analysis gets no faster (doc/parallel-sema.md).
+fn autoSemaThreads(thread_limit: usize) u32 {
+    return @intCast(@max(1, @min(8, thread_limit -| 1)));
+}
+
+fn semaThreadsFromEnv(environ_map: *const process.Environ.Map) ?u32 {
+    const str = environ_map.get("ZIG_SEMA_THREADS") orelse return null;
+    return @max(1, std.fmt.parseUnsigned(u32, str, 10) catch 1);
+}
+
 fn jitCmdInner(
     gpa: Allocator,
     arena: Allocator,
@@ -5151,6 +5286,7 @@ fn jitCmdInner(
             .emit_bin = .yes_cache,
             .self_exe_path = self_exe_path,
             .thread_limit = thread_limit,
+            .sema_config = .{ .threads = semaThreadsFromEnv(environ_map) orelse autoSemaThreads(thread_limit) },
             .cache_mode = .whole,
             .environ_map = environ_map,
         }) catch |err| switch (err) {

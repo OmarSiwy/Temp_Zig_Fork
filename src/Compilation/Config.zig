@@ -132,6 +132,7 @@ pub const ResolveError = error{
     LldIncompatibleObjectFormat,
     LldIncompatibleWithSelfHostedBackend,
     LtoRequiresLld,
+    LtoRequiresLlvmBackend,
     SanitizeThreadRequiresLibCpp,
     LibCRequiresLibUnwind,
     LibCppRequiresLibUnwind,
@@ -328,6 +329,15 @@ pub fn resolve(options: Options) ResolveError!Config {
             if (!target_util.hasLlvmSupport(target, target.ofmt))
                 return error.LlvmLacksTargetSupport;
 
+            break :b true;
+        }
+
+        // LTO is done by LLD on bitcode, which only the LLVM backend writes. Without this, a Debug
+        // build picks a self-hosted backend and `link.File.open` fails an assertion (fork issue #9).
+        // Where LLD cannot link, `error.LtoRequiresLld` below stays the answer.
+        if (options.lto != null and options.lto != .none and target_util.hasLldSupport(target.ofmt)) {
+            if (options.use_llvm == false or !build_options.have_llvm) return error.LtoRequiresLlvmBackend;
+            if (!target_util.hasLlvmSupport(target, target.ofmt)) return error.LlvmLacksTargetSupport;
             break :b true;
         }
 

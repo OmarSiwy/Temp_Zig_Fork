@@ -41,6 +41,18 @@ pub const Context = opaque {
     pub const getBrokenDebugInfo = ZigLLVMGetBrokenDebugInfo;
     extern fn ZigLLVMGetBrokenDebugInfo(C: *Context) bool;
 
+    /// Joins the modules of `-fllvm-parts` (issue #9) into one that belongs to this context.
+    pub const linkParts = ZigLLVMLinkParts;
+    extern fn ZigLLVMLinkParts(
+        C: *Context,
+        bitcode: [*]const [*]const u8,
+        bitcode_len: [*]const usize,
+        n: usize,
+        internalize: bool,
+        OutModule: **Module,
+        ErrorMessage: *[*:0]const u8,
+    ) bool;
+
     pub const intType = LLVMIntTypeInContext;
     extern fn LLVMIntTypeInContext(C: *Context, NumBits: c_uint) *Type;
 };
@@ -49,6 +61,10 @@ pub const Module = opaque {
     pub const dispose = LLVMDisposeModule;
     extern fn LLVMDisposeModule(*Module) void;
 };
+
+/// Whether different contexts can be used on different threads. LLVM can be built without that.
+pub const isMultithreaded = LLVMIsMultithreaded;
+extern fn LLVMIsMultithreaded() Bool;
 
 pub const disposeMessage = LLVMDisposeMessage;
 extern fn LLVMDisposeMessage(Message: [*:0]const u8) void;
@@ -96,6 +112,7 @@ pub const TargetMachine = opaque {
         llvm_ir_filename: ?[*:0]const u8,
         bitcode_filename: ?[*:0]const u8,
         coverage: Coverage,
+        thin_summary: bool,
 
         pub const LtoPhase = enum(c_int) {
             None,
@@ -139,6 +156,33 @@ pub const TargetMachine = opaque {
         M: *Module,
         ErrorMessage: *[*:0]const u8,
         options: *const EmitOptions,
+    ) bool;
+
+    /// Optimizes the whole module, then generates `n` object files in parallel (issue #9).
+    pub const emitSplit = ZigLLVMTargetMachineEmitSplit;
+    extern fn ZigLLVMTargetMachineEmitSplit(
+        T: *TargetMachine,
+        M: *Module,
+        ErrorMessage: *[*:0]const u8,
+        options: *const EmitOptions,
+        bin_filenames: [*]const [*:0]const u8,
+        n: usize,
+        jobs: c_uint,
+    ) bool;
+
+    /// Compiles `n` thin modules to `n` object files, each importing from the others (issue #9).
+    pub const thinLink = ZigLLVMThinLink;
+    extern fn ZigLLVMThinLink(
+        T: *TargetMachine,
+        in_paths: [*]const [*:0]const u8,
+        out_paths: [*]const [*:0]const u8,
+        n: usize,
+        keep: [*]const [*:0]const u8,
+        keep_len: usize,
+        is_dyn_lib: bool,
+        allow_machine_outliner: bool,
+        jobs: c_uint,
+        ErrorMessage: *[*:0]const u8,
     ) bool;
 
     pub const createTargetDataLayout = LLVMCreateTargetDataLayout;

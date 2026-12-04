@@ -1839,7 +1839,14 @@ fn airSwitchBr(self: *FuncGen, inst: Air.Inst.Index, is_dispatch_loop: bool) Tod
         const table_val = try o.builder.arrayConst(table_llvm_ty, table_elems);
 
         const table_variable = try o.builder.addVariable(
-            try o.builder.strtabStringFmt("__jmptab_{d}", .{@backingInt(inst)}),
+            if (zcu.llvm_parts.len == 1)
+                try o.builder.strtabStringFmt("__jmptab_{d}", .{@backingInt(inst)})
+            else
+                // The builder would number equal names in the order functions are lowered, which is not
+                // the same on every run.
+                try o.builder.strtabStringFmt("__jmptab_{d}${x:0>16}", .{
+                    @backingInt(inst), try Zcu.Identity.ofNav(self.pt, self.nav_index),
+                }),
             table_llvm_ty,
             .default,
         );

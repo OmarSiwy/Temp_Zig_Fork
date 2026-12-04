@@ -80,6 +80,9 @@ struct ZigLLVMEmitOptions {
     const char *llvm_ir_filename;
     const char *bitcode_filename;
     ZigLLVMCoverageOptions coverage;
+    // Write `bin_filename` as a ThinLTO module: the ThinLTO pre-link pipeline, then bitcode with a
+    // module summary and hash (fork issue #9). `lto` must be `ThinPreLink`.
+    bool thin_summary;
 };
 
 // synchronize with llvm/include/Object/Archive.h::Object::Archive::Kind
@@ -104,6 +107,26 @@ enum ZigLLVMFloatABI {
 
 ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
     char **error_message, const ZigLLVMEmitOptions *options);
+
+// Optimizes `module_ref` whole, like `ZigLLVMTargetMachineEmitToFile`, then splits it `n` ways and
+// writes `n` object files in parallel, on at most `jobs` threads (issue #9). `options->bin_filename`
+// is ignored.
+ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitSplit(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
+    char **error_message, const ZigLLVMEmitOptions *options, const char *const *bin_filenames, size_t n,
+    unsigned jobs);
+
+// Joins the `n` modules of `-fllvm-parts` into one and sorts its functions and globals (issue #9).
+// `internalize` makes the symbols that the parts shared internal again; it must be false if the
+// modules are not the whole program. The result belongs to `context_ref`.
+ZIG_EXTERN_C bool ZigLLVMLinkParts(LLVMContextRef context_ref, const char *const *bitcode, const size_t *bitcode_len,
+    size_t n, bool internalize, LLVMModuleRef *module_out, char **error_message);
+
+// The thin link of `-fllvm-split=thin` (issue #9), over `n` modules written with `thin_summary`:
+// `in_paths[i]` is compiled to `out_paths[i]`, importing from the other modules. `keep` are the
+// names of the symbols that code outside these modules may refer to. Uses at most `jobs` threads.
+ZIG_EXTERN_C bool ZigLLVMThinLink(LLVMTargetMachineRef targ_machine_ref, const char *const *in_paths,
+    const char *const *out_paths, size_t n, const char *const *keep, size_t keep_len, bool is_dyn_lib,
+    bool allow_machine_outliner, unsigned jobs, char **error_message);
 
 ZIG_EXTERN_C LLVMTargetMachineRef ZigLLVMCreateTargetMachine(LLVMTargetRef T, const char *Triple,
     const char *CPU, const char *Features, LLVMCodeGenOptLevel Level, LLVMRelocMode Reloc,
