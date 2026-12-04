@@ -11,6 +11,9 @@
 # With a reference compiler, the stripped output of every one-part mode must have the same bytes as
 # the reference's. Set LTO_SKIP_CROSS=1 to leave out the Windows and WASI links (they build a libc).
 set -eu
+# Analysis threads default to -j minus one; "default output" here means stock Zig's, one thread.
+# Checks that want threads pass --sema-threads, which overrides this.
+export ZIG_SEMA_THREADS=1
 zig=$1
 ref=${2:-}
 dir=$(cd "$(dirname "$0")" && pwd)
