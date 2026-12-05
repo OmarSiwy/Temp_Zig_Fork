@@ -27815,7 +27815,7 @@ fn elemValVector(
     }
 
     const maybe_undef_vector_val = sema.resolveValue(vector);
-    const index_val = try sema.resolveConstValue(block, elem_index_src, elem_index, .{
+    const index_val = try sema.resolveConstDefinedValue(block, elem_index_src, elem_index, .{
         .simple = .vector_index,
     });
 
@@ -27858,7 +27858,7 @@ fn elemPtrVector(
     }
 
     const maybe_vector_ptr_val = sema.resolveValue(vector_ptr);
-    const index_val = try sema.resolveConstValue(block, elem_index_src, elem_index, .{
+    const index_val = try sema.resolveConstDefinedValue(block, elem_index_src, elem_index, .{
         .simple = .vector_index,
     });
     const index = index_val.toUnsignedInt(zcu);
