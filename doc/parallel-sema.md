@@ -145,7 +145,7 @@ whatever happens to the modules afterwards. `-flto=full -fllvm-split=thin` is an
 
 Environment variables for test harnesses: `ZIG_SEMA_THREADS=N` sets the default of `--sema-threads`
 (`ZIG_SEMA_THREADS=1` turns threads off everywhere, including under `zig build`),
-and raises the default `-j` to at least N + 1. `ZIG_SEMA_PARALLEL_UPDATE_MIN=N` sets the default of
+and raises the default `-j` to at least N + 1. `ZIG_LLVM_PARTS=N` and `ZIG_LLVM_SPLIT=codegen|thin` set the defaults of `-fllvm-parts` and `-fllvm-split`. `ZIG_SEMA_PARALLEL_UPDATE_MIN=N` sets the default of
 `--debug-parallel-update-min`.
 
 ## How it works, in short
