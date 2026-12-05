@@ -5288,6 +5288,10 @@ fn jitCmdInner(
             try root_mod.deps.put(arena, "aro", aro_mod);
         }
 
+        const jit_llvm_parts: u32 = if (environ_map.get("ZIG_LLVM_PARTS")) |str|
+            @max(1, std.fmt.parseUnsigned(u32, str, 10) catch 1)
+        else
+            @intCast(@max(1, @min(8, thread_limit)));
         var create_diag: Compilation.CreateDiagnostic = undefined;
         const comp = Compilation.create(gpa, arena, io, &create_diag, .{
             .dirs = dirs,
@@ -5302,6 +5306,12 @@ fn jitCmdInner(
                 .{ .threads = n }
             else
                 .{ .threads = autoSemaThreads(thread_limit), .order_independent = true },
+            // The maker and the other tools built here are compiled once per compiler and cached,
+            // so their bytes need not be the same on every run: LLVM works on several parts in
+            // parallel, and optimizes them in parallel (`-fllvm-split=thin`). `ZIG_LLVM_PARTS`
+            // still decides when it is set.
+            .llvm_parts = jit_llvm_parts,
+            .llvm_split = if (jit_llvm_parts > 1 and config.lto == .none) .thin else null,
             .cache_mode = .whole,
             .environ_map = environ_map,
         }) catch |err| switch (err) {

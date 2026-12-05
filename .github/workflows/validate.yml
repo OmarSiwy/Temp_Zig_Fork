@@ -69,6 +69,14 @@ jobs:
           result/bin/zig run -fllvm-parts=4 "$RUNNER_TEMP/hello.zig"
           ZIG_SEMA_THREADS=1 result/bin/zig run "$RUNNER_TEMP/hello.zig"
 
+      # `zig build` first compiles the build system itself, with LLVM parts and the thin split.
+      - name: zig init, zig build
+        run: |
+          mkdir "$RUNNER_TEMP/proj" && cd "$RUNNER_TEMP/proj"
+          "$GITHUB_WORKSPACE/result/bin/zig" init
+          "$GITHUB_WORKSPACE/result/bin/zig" build
+          "$GITHUB_WORKSPACE/result/bin/zig" build test
+
       # The LLVM tools (llvm-bcanalyzer, llvm-nm) of the LLVM this branch is built against, for
       # test/lto/run.sh; the version is the one flake.nix uses.
       - name: LLVM tools
