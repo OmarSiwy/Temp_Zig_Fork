@@ -56,20 +56,73 @@ for name in main asm; do
     done
 done
 
-# Names of struct types are not covered by the guarantee: LLVM numbers duplicates. They do not matter
-# to the optimizer, so drop them. Debug info is not covered either (P11), so build without it.
+# Same bytes on every run with several parts (issue #12, doc/llvm-determinism.md). Only where
+# -freproducible is switched on for LLVM output. Nothing is normalized: with several parts a struct
+# type is a literal type, so there are no type names left to hide.
+# $1: label, $2: file to hash, relative to $tmp, $3: source. The rest are options. Six builds. An IR
+# file is hashed without its module name and source file name, which hold the cache directory. When
+# runs differ, the first two different outputs are kept under $TMPDIR/llvm_parts_diffs for diffing
+# (CI uploads them).
+# sh has no local variables: every name here starts with `sf_`.
+same_file() {
+    sf_label=$1 sf_file=$2 sf_src=$3
+    shift 3
+    sf_keep=${TMPDIR:-/tmp}/llvm_parts_diffs/$(printf '%s' "$sf_label" | tr -c 'A-Za-z0-9_-' '_')
+    sf_hashes=
+    for sf_i in 1 2 3 4 5 6; do
+        build "$@" "$sf_src" || { sf_hashes="$sf_hashes build-failed"; continue; }
+        sf_hash=$(grep -av -e '^; ModuleID' -e '^source_filename' "$tmp/$sf_file" | sha256sum | cut -c1-16)
+        case " $sf_hashes " in
+            *" $sf_hash "*) ;;
+            *) mkdir -p "$sf_keep" && cp "$tmp/$sf_file" "$sf_keep/$sf_i-$sf_hash" ;;
+        esac
+        sf_hashes="$sf_hashes $sf_hash"
+    done
+    sf_count=$(printf '%s\n' $sf_hashes | sort -u | wc -l)
+    if [ "$sf_count" -eq 1 ] && [ "${sf_hashes#*build-failed}" = "$sf_hashes" ]; then
+        echo "ok   $sf_label"
+        rm -rf "$sf_keep"
+    else
+        echo "FAIL $sf_label: $sf_count different outputs in 6 runs (kept in $sf_keep)"
+        fail=1
+    fi
+}
 if [ "$llvm_repro" -eq 0 ]; then
-    echo "skip optimized IR is the same on every run (-freproducible is not switched on for LLVM yet)"
+    echo "skip same bytes on every run with several parts (-freproducible is not switched on for LLVM yet)"
 else
-hashes=$(for i in 1 2 3 4 5 6; do
-    build -OReleaseFast -fstrip -fllvm-parts=8 --sema-threads=8 -femit-llvm-ir="$tmp/$i.ll" "$dir/main.zig"
-    grep -v -e '^source_filename' -e '^; ModuleID' -e '^%.* = type ' "$tmp/$i.ll" |
-        sed -E 's/%"[^"]*"/%T/g; s/%[A-Za-z_][A-Za-z0-9_.$-]*/%T/g' | md5sum
-done | sort -u | wc -l)
-if [ "$hashes" -eq 1 ]; then echo "ok   optimized IR is the same on every run"; else
-    echo "FAIL optimized IR: $hashes different outputs in 6 runs"
-    fail=1
-fi
+    for name in main shapes; do
+        # What the optimizer is given: -femit-llvm-ir joins the parts, and Debug changes nothing.
+        same_file "$name: joined module before optimization" ir.ll "$dir/$name.zig" \
+            -ODebug -fstrip -fllvm-parts=8 --sema-threads=8 -femit-llvm-ir="$tmp/ir.ll"
+        same_file "$name: joined module before optimization, with debug info" ir.ll "$dir/$name.zig" \
+            -ODebug -fno-strip -fllvm-parts=8 --sema-threads=8 -femit-llvm-ir="$tmp/ir.ll"
+        same_file "$name: optimized IR" ir.ll "$dir/$name.zig" \
+            -OReleaseFast -fstrip -fllvm-parts=8 --sema-threads=8 -femit-llvm-ir="$tmp/ir.ll"
+    done
+    # The executable in each mode of the table in doc/parallel-sema.md.
+    for mode in "-OReleaseFast -fstrip" "-OReleaseFast" "-OReleaseSafe -fstrip" \
+        "-OReleaseFast -fstrip -fllvm-split=thin" "-OReleaseFast -fstrip -flto=full" \
+        "-OReleaseFast -fstrip -flto=thin" "-ODebug -flto=thin"; do
+        for name in main shapes; do
+            # shellcheck disable=SC2086 # the mode is several words
+            same_file "$name $mode, 8 parts: same executable" exe "$dir/$name.zig" $mode -fllvm-parts=8 --sema-threads=8
+        done
+    done
+    # 1 job = N jobs. The thread count is left automatic: given as 1 explicitly, made-up names use
+    # stock Zig's counters, and with N hashes (doc/parallel-sema.md, difference 5).
+    one_job() {
+        env -u ZIG_SEMA_THREADS "$zig" build-exe --zig-lib-dir "$lib" -fllvm -femit-bin="$tmp/exe" \
+            -fllvm-parts=8 "$@" "$dir/shapes.zig" && sha256sum <"$tmp/exe"
+    }
+    for mode in "-ODebug" "-OReleaseFast -fstrip"; do
+        # shellcheck disable=SC2086 # the mode is several words
+        if [ "$(one_job -j1 $mode)" = "$(one_job -j9 $mode)" ]; then
+            echo "ok   $mode, 8 parts: -j1 and -j9 give the same executable"
+        else
+            echo "FAIL $mode, 8 parts: -j1 and -j9 give different executables"
+            fail=1
+        fi
+    done
 fi
 
 # More parts than `-j` allows threads: the split still gives every part its object.
