@@ -181,6 +181,10 @@ pub fn get(pool: *ConstPool, pt: Zcu.PerThread, user: User, val: InternPool.Inde
     }
     return index;
 }
+/// Whether `ty`, a type in the pool, has every container it depends on marked complete.
+pub fn isComplete(pool: *const ConstPool, ty: Type, zcu: *const Zcu) bool {
+    return pool.checkType(ty, zcu);
+}
 pub fn getIfExists(pool: *ConstPool, val: InternPool.Index) ?ConstPool.Index {
     return @fromBackingInt(@intCast(pool.values.getIndex(val) orelse return null));
 }

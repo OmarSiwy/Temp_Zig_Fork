@@ -711,6 +711,8 @@ pub const Object = struct {
             try o.builder.addNamedMetadata(try o.builder.string("llvm.module.flags"), module_flags.items);
         }
 
+        if (o.isShared()) try o.resolveAllAlignments(pt);
+
         {
             var p: Builder.Print = .{ .name = comp.root_name, .builder = &o.builder, .err = null };
             std.log.scoped(.@"llvm-ir").debug("{f}", .{&p});
@@ -1185,6 +1187,25 @@ pub const Object = struct {
 
     fn flushTypePool(o: *Object, pt: Zcu.PerThread) link.Error!void {
         try o.type_pool.flushPending(pt, .{ .llvm = o });
+    }
+
+    /// Sets every `align` attribute that waits on a type's ABI alignment (`lazyAbiAlignment`) from
+    /// the finished program, just before the module is written (issue #12). With several parts, a
+    /// part can add a type to `type_pool` outside `updateFunc` (requests from other parts, foreign
+    /// declarations), and learns that a container is complete through queued notices, so what was
+    /// resolved when, and whether at all in a stripped build, followed thread timing. Every type is
+    /// resolved by now, so this depends only on the program.
+    fn resolveAllAlignments(o: *Object, pt: Zcu.PerThread) link.Error!void {
+        try o.flushTypePool(pt);
+        const zcu = o.zcu;
+        for (o.lazy_abi_aligns.items, 0..) |fwd_ref, i| {
+            const index: link.ConstPool.Index = @fromBackingInt(@intCast(i));
+            const ty: Type = .fromInterned(index.val(&o.type_pool));
+            o.builder.resolveAlignmentForwardReference(fwd_ref, if (o.type_pool.isComplete(ty, zcu))
+                ty.abiAlignment(zcu).toLlvm()
+            else
+                .fromByteUnits(1));
+        }
     }
 
     pub fn updateExports(
