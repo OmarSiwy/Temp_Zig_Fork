@@ -163,4 +163,5 @@ jobs:
           # prebuilt.json is not part of the source id, so a commit pushed meanwhile can be rebased onto.
           git push origin "HEAD:$branch" || { git pull -q --rebase origin "$branch" && git push origin "HEAD:$branch"; }
           # `parallel-sema` is the name the docs and flake.lock files use for `main`.
-          if [ "$branch" = main ]; then git push origin HEAD:parallel-sema || echo "parallel-sema not moved (not a fast-forward)"; fi
+          # It only mirrors `main`, so it is set, not fast-forwarded.
+          if [ "$branch" = main ]; then git push --force origin HEAD:parallel-sema; fi

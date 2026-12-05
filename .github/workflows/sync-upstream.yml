@@ -92,7 +92,9 @@ jobs:
       # Fast-forward only: if someone pushed to `main` meanwhile, this fails and the next run
       # merges again.
       - name: Move main and parallel-sema to the tested merge
-        run: git push origin "${{ needs.merge.outputs.sha }}:refs/heads/main" "${{ needs.merge.outputs.sha }}:refs/heads/parallel-sema"
+        # Atomic, so that the two never part. `parallel-sema` only mirrors `main`, so it is set, not
+        # fast-forwarded.
+        run: git push --atomic origin "${{ needs.merge.outputs.sha }}:refs/heads/main" "+${{ needs.merge.outputs.sha }}:refs/heads/parallel-sema"
 
       # Pushes made with GITHUB_TOKEN start no workflows, but a dispatch does: validate.yml on
       # `main` builds and tests once more and publishes the download (its release job).
