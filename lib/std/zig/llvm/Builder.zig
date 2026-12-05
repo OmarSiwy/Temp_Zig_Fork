@@ -3054,7 +3054,9 @@ pub const Alignment = enum(u6) {
 
     pub const Lazy = enum(u32) {
         /// Values which fit in a `u6` are already-resolved `Alignment` values. Other values are
-        /// indices into `Builder.alignment_forward_references`, offset by `maxInt(u6)`.
+        /// indices into `Builder.alignment_forward_references`, offset by `maxInt(u6) + 1`. (An
+        /// offset of `maxInt(u6)` made the first forward reference equal to `Alignment.default`,
+        /// so it always resolved to no alignment.)
         _,
 
         pub fn wrap(a: Alignment) Lazy {
@@ -3063,15 +3065,15 @@ pub const Alignment = enum(u6) {
         pub fn resolve(l: Lazy, b: *const Builder) Alignment {
             return switch (@backingInt(l)) {
                 0...maxInt(u6) => |raw| @fromBackingInt(@intCast(raw)),
-                else => |offset_index| b.alignment_forward_references.items[offset_index - maxInt(u6)],
+                else => |offset_index| b.alignment_forward_references.items[offset_index - maxInt(u6) - 1],
             };
         }
 
         fn fromFwdRefIndex(index: usize) Lazy {
-            return @fromBackingInt(@intCast(index + maxInt(u6)));
+            return @fromBackingInt(@intCast(index + maxInt(u6) + 1));
         }
         fn toFwdRefIndex(l: Lazy) usize {
-            return @backingInt(l) - maxInt(u6);
+            return @backingInt(l) - maxInt(u6) - 1;
         }
     };
 
