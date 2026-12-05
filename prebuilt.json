@@ -1,7 +1,7 @@
 {
   "x86_64-linux": {
-    "source": "cww9l47rasq9xggb8y6hw4bn859yxzxs-source",
-    "hash": "sha256-q2baZvfDG1O9Z1JdjU/XuK/yggNkdb3fjrJmt4djsjk=",
-    "url": "https://github.com/OmarSiwy/Temp_Zig_Fork/releases/download/zig-cww9l47rasq9xggb8y6hw4bn859yxzxs/zig-x86_64-linux.tar.xz"
+    "source": "rls3kfcq50k9zaywcx34zhcdx7p8q4kq-source",
+    "hash": "sha256-Sb9Zr9KyZS4PRv9IhpJjtSh4Nlw6PVdoAnzRutz7AcI=",
+    "url": "https://github.com/OmarSiwy/Temp_Zig_Fork/releases/download/zig-rls3kfcq50k9zaywcx34zhcdx7p8q4kq/zig-x86_64-linux.tar.xz"
   }
 }
