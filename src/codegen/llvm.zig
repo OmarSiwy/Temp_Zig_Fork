@@ -273,6 +273,19 @@ pub const Object = struct {
         return o.zcu.llvm_parts.len > 1;
     }
 
+    /// The LLVM type of a struct or union whose fields lower to `body`. One part gets upstream's named
+    /// type. Several parts get the literal struct type itself (issue #12): the builder numbers named
+    /// types of one name in arrival order, and LLVM's linker merges named types of one shape into
+    /// whichever it met first, which changes what the optimizer folds from run to run
+    /// (doc/llvm-determinism.md). A literal type is its fields, in every part and every run.
+    fn containerType(o: *Object, t: Type, body: Builder.Type) Allocator.Error!Builder.Type {
+        if (o.isShared()) return body;
+        const ip = &o.zcu.intern_pool;
+        const ty = try o.builder.opaqueType(try o.builder.string(t.containerTypeName(ip).fqn.toSlice(ip)));
+        o.builder.namedTypeSetBody(ty, body);
+        return ty;
+    }
+
     /// The content identity of a value or type, or 0 if there is only one part, which owns everything.
     fn identity(o: *const Object, val: InternPool.Index) Allocator.Error!u64 {
         if (!o.isShared()) return 0;
@@ -2903,13 +2916,8 @@ pub const Object = struct {
                         }
                     }
 
-                    const ty = try o.builder.opaqueType(try o.builder.string(t.containerTypeName(ip).fqn.toSlice(ip)));
+                    const ty = try o.containerType(t, try o.builder.structType(struct_kind, llvm_field_types.items));
                     try o.type_map.put(o.gpa, t.toIntern(), ty);
-
-                    o.builder.namedTypeSetBody(
-                        ty,
-                        try o.builder.structType(struct_kind, llvm_field_types.items),
-                    );
                     return ty;
                 },
                 .tuple_type => |tuple_type| {
@@ -2993,13 +3001,8 @@ pub const Object = struct {
                     };
 
                     if (layout.tag_size == 0) {
-                        const ty = try o.builder.opaqueType(try o.builder.string(t.containerTypeName(ip).fqn.toSlice(ip)));
+                        const ty = try o.containerType(t, try o.builder.structType(.normal, &.{payload_ty}));
                         try o.type_map.put(o.gpa, t.toIntern(), ty);
-
-                        o.builder.namedTypeSetBody(
-                            ty,
-                            try o.builder.structType(.normal, &.{payload_ty}),
-                        );
                         return ty;
                     }
                     const enum_tag_ty = try o.lowerType(.fromInterned(union_obj.enum_tag_type), repr);
@@ -3021,13 +3024,8 @@ pub const Object = struct {
                         llvm_fields_len += 1;
                     }
 
-                    const ty = try o.builder.opaqueType(try o.builder.string(t.containerTypeName(ip).fqn.toSlice(ip)));
+                    const ty = try o.containerType(t, try o.builder.structType(.normal, llvm_fields[0..llvm_fields_len]));
                     try o.type_map.put(o.gpa, t.toIntern(), ty);
-
-                    o.builder.namedTypeSetBody(
-                        ty,
-                        try o.builder.structType(.normal, llvm_fields[0..llvm_fields_len]),
-                    );
                     return ty;
                 },
                 .opaque_type, .spirv_type => unreachable, // no runtime bits

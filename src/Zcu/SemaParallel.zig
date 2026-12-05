@@ -60,7 +60,7 @@ pub const reproducible_enabled = struct {
     /// The LLVM backend, linked by LLD (ELF, COFF, Wasm) or by the old Mach-O linker. Rests on
     /// every LLVM part being sorted before it is compiled (`ZigLLVMLinkParts`, `sortModule`).
     /// Checks: `test/llvm_parts/run.sh` ("same bytes on every run"), `ci/macho-repro.sh`.
-    pub const llvm = false;
+    pub const llvm = true;
     /// A self-hosted backend with the new ELF linker, for a static, stripped, non-PIE executable.
     /// On `parallel-sema` this rests on `Elf2.canonicalize`, `Elf2.sortSymtab` and `Elf2.sortShdrs`.
     /// This snapshot's ELF linker is too different for those to be ported, so it stays off here.

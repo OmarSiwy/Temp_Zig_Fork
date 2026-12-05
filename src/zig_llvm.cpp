@@ -634,21 +634,64 @@ static std::tuple<StringRef, StringRef, unsigned, uint64_t> debugEnumKey(const M
     return {type->getName(), type->getFilename(), type->getLine(), type->getSizeInBits()};
 }
 
+// Orders two enumerations by `debugEnumKey`, then by their enumerators (name, then value) and the
+// name of their tag type, so that two different ones with equal name, file, line and size do not
+// keep the order they came in. Equal in all of that, they are one node and already dropped.
+static bool debugEnumLess(const Metadata *a, const Metadata *b) {
+    auto key_a = debugEnumKey(a), key_b = debugEnumKey(b);
+    if (key_a != key_b) return key_a < key_b;
+    const auto *type_a = dyn_cast_or_null<DICompositeType>(a);
+    const auto *type_b = dyn_cast_or_null<DICompositeType>(b);
+    if (type_a == nullptr || type_b == nullptr) return type_a == nullptr && type_b != nullptr;
+    DINodeArray elems_a = type_a->getElements(), elems_b = type_b->getElements();
+    if (elems_a.size() != elems_b.size()) return elems_a.size() < elems_b.size();
+    for (unsigned i = 0; i < elems_a.size(); i += 1) {
+        const auto *en_a = dyn_cast_or_null<DIEnumerator>(elems_a[i]);
+        const auto *en_b = dyn_cast_or_null<DIEnumerator>(elems_b[i]);
+        if (en_a == nullptr || en_b == nullptr) continue;
+        if (en_a->getName() != en_b->getName()) return en_a->getName() < en_b->getName();
+        const APInt &val_a = en_a->getValue(), &val_b = en_b->getValue();
+        if (val_a.getBitWidth() != val_b.getBitWidth()) return val_a.getBitWidth() < val_b.getBitWidth();
+        if (val_a != val_b) return val_a.ult(val_b);
+    }
+    StringRef base_a = type_a->getBaseType() ? type_a->getBaseType()->getName() : StringRef();
+    StringRef base_b = type_b->getBaseType() ? type_b->getBaseType()->getName() : StringRef();
+    return base_a < base_b;
+}
+
 // A compile unit lists its global variables and its enumeration types, and the debug information is
 // written in the order of those lists. Zig appends to them as the threads get to each declaration
 // (`Object.debug_globals`, `Object.debug_enums`). Sorts both by content (issue #12).
 //
-// A linkage name is unique in the program (`name$identity`). Two enumerations with equal name,
-// file, line and size keep the order they came in.
+// Global variables are listed in the order of the variables that carry them. `sortModule` has put
+// those in name order already, and a symbol name is unique in the program, while the name a
+// variable's description holds is not. Enumerations are ordered by `debugEnumLess`.
 //
 // With several parts, an update of a container type can reach a part after the type was lowered. It
 // is then lowered again, and an enumeration is listed a second time. LLVM makes equal descriptions
 // one node when it parses, so the second entry is the same pointer, and is dropped here.
 static void sortDebugLists(Module &m) {
+    // Position of each global variable description, plus one: that of the first variable carrying
+    // it. 0, what `lookup` returns for a description no variable carries, sorts last.
+    DenseMap<const Metadata *, unsigned> rank;
+    {
+        unsigned next = 1;
+        SmallVector<DIGlobalVariableExpression *, 1> attached;
+        for (GlobalVariable &gv : m.globals()) {
+            attached.clear();
+            gv.getDebugInfo(attached);
+            for (DIGlobalVariableExpression *expr : attached) rank.try_emplace(expr, next++);
+        }
+    }
     for (DICompileUnit *unit : m.debug_compile_units()) {
         if (const MDTuple *globals = unit->getGlobalVariables().get()) {
             SmallVector<Metadata *, 0> sorted(globals->op_begin(), globals->op_end());
-            llvm::stable_sort(sorted, [](const Metadata *a, const Metadata *b) {
+            // Descriptions that no variable carries (none today) go last, by `debugGlobalKey`.
+            llvm::stable_sort(sorted, [&rank](const Metadata *a, const Metadata *b) {
+                unsigned rank_a = rank.lookup(a), rank_b = rank.lookup(b);
+                if (rank_a == 0) rank_a = UINT_MAX;
+                if (rank_b == 0) rank_b = UINT_MAX;
+                if (rank_a != rank_b) return rank_a < rank_b;
                 return debugGlobalKey(a) < debugGlobalKey(b);
             });
             unit->replaceGlobalVariables(MDTuple::get(m.getContext(), sorted));
@@ -659,9 +702,7 @@ static void sortDebugLists(Module &m) {
             for (const MDOperand &operand : enums->operands()) {
                 if (listed.insert(operand.get()).second) sorted.push_back(operand.get());
             }
-            llvm::stable_sort(sorted, [](const Metadata *a, const Metadata *b) {
-                return debugEnumKey(a) < debugEnumKey(b);
-            });
+            llvm::stable_sort(sorted, debugEnumLess);
             unit->replaceEnumTypes(MDTuple::get(m.getContext(), sorted));
         }
     }
