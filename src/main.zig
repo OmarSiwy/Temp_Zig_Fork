@@ -957,6 +957,7 @@ fn buildOutputType(
     var sema_threads_set = false;
     var llvm_parts: u32 = 1;
     var llvm_split: ?Compilation.LlvmSplit = null;
+    var llvm_split_from_env = false;
     // Lets test harnesses run every compilation with threads without changing their command
     // lines. The flags below override it.
     if (environ_map.get("ZIG_SEMA_THREADS")) |str| {
@@ -966,6 +967,12 @@ fn buildOutputType(
     }
     if (environ_map.get("ZIG_LLVM_PARTS")) |str| {
         llvm_parts = @max(1, std.fmt.parseUnsigned(u32, str, 10) catch 1);
+    }
+    // `-fllvm-split` for every compile under `zig build`, whose compile steps cannot pass it.
+    if (environ_map.get("ZIG_LLVM_SPLIT")) |str| {
+        llvm_split = std.meta.stringToEnum(Compilation.LlvmSplit, str) orelse
+            fatal("expected [codegen|thin] in ZIG_LLVM_SPLIT, found {q}", .{str});
+        llvm_split_from_env = true;
     }
     if (environ_map.get("ZIG_SEMA_PARALLEL_UPDATE_MIN")) |str| {
         sema_config.parallel_update_min = std.fmt.parseUnsigned(u32, str, 10) catch 256;
@@ -1560,6 +1567,7 @@ fn buildOutputType(
                     } else if (mem.cutPrefix(u8, arg, "-fllvm-split=")) |str| {
                         llvm_split = std.meta.stringToEnum(Compilation.LlvmSplit, str) orelse
                             fatal("expected codegen or thin after -fllvm-split=, found {q}", .{str});
+                        llvm_split_from_env = false;
                     } else if (mem.eql(u8, arg, "-freproducible")) {
                         sema_config.reproducible = true;
                     } else if (mem.eql(u8, arg, "-fno-reproducible")) {
@@ -3738,6 +3746,16 @@ fn buildOutputType(
     }
     // `-fllvm-split` is what Zig does to its own code, `-flto` is what the linker does to everything
     // (fork issue #9). Full LTO optimizes one module, and `-flto=thin` needs one thin module per part.
+    // A split that `ZIG_LLVM_SPLIT` asked for gives way to `-flto`; only flags contradict each other.
+    if (llvm_split_from_env) switch (create_module.resolved_options.lto) {
+        .none => {},
+        .full => if (llvm_split == .thin) {
+            llvm_split = null;
+        },
+        .thin => if (llvm_split == .codegen) {
+            llvm_split = null;
+        },
+    };
     if (llvm_split) |split| switch (create_module.resolved_options.lto) {
         .none => {},
         .full => if (split == .thin) {
