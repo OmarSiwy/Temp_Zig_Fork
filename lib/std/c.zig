@@ -11598,8 +11598,8 @@ pub const strdup = switch (builtin.abi) {
     .msvc => private._strdup,
     else => private.strdup,
 };
-pub extern "c" fn strnlen(s: [*:0]const c_char, n: usize) callconv(.c) usize;
-pub extern "c" fn strndup(s: [*:0]const c_char, n: usize) ?[*:0]c_char;
+pub extern "c" fn strnlen(s: [*]const c_char, n: usize) callconv(.c) usize;
+pub extern "c" fn strndup(s: [*]const c_char, n: usize) ?[*:0]c_char;
 pub extern "c" fn wcsnlen(s: [*:0]const wchar_t, n: usize) callconv(.c) usize;
 pub const wcsdup = switch (builtin.abi) {
     .msvc => private._wcsdup,
@@ -11644,6 +11644,11 @@ pub extern "c" fn ldiv(a: c_long, b: c_long) ldiv_t;
 pub extern "c" fn lldiv(a: c_longlong, b: c_longlong) lldiv_t;
 
 pub extern "c" fn wcslen(s: [*:0]const wchar_t) usize;
+
+pub const EOF = -1;
+
+pub extern "c" fn tolower(c: c_int) c_int;
+pub extern "c" fn toupper(c: c_int) c_int;
 
 pub extern "c" fn atoi(str: [*:0]const c_char) c_int;
 pub extern "c" fn atol(str: [*:0]const c_char) c_long;
